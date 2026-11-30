@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any, Literal
 
 from loguru import logger
 
@@ -13,6 +14,11 @@ from pyttern.language_processors.python_processor import PythonProcessor
 from pyttern.pattern.compiled import CompiledPattern, LeafPattern
 from pyttern.pattern.composite import CompositePattern, AndPattern, OrPattern, NotPattern
 from pyttern.subpattern.catalog import SubPatternCatalog
+
+try:
+    from pyttern._rust import RustCompiledPattern as _RustCompiledPattern
+except ImportError:
+    _RustCompiledPattern = None  # type: ignore[assignment,misc]
 
 
 class PatternCompiler:
@@ -25,7 +31,11 @@ class PatternCompiler:
         self,
         language: Languages | str | BaseProcessor,
         catalog: SubPatternCatalog | None = None,
+        backend: Literal["auto", "rust", "antlr"] = "auto",
     ) -> None:
+        if backend not in ("auto", "rust", "antlr"):
+            raise ValueError(f"Unsupported backend: {backend}")
+        self.backend: Literal["auto", "rust", "antlr"] = backend
         self.language: Languages | None
         if isinstance(language, BaseProcessor):
             self.processor = language
@@ -52,6 +62,17 @@ class PatternCompiler:
 
         self.catalog = catalog if catalog is not None else SubPatternCatalog()
 
+    def _should_use_rust(self) -> bool:
+        if self.backend == "antlr":
+            return False
+        if self.language != Languages.PYTHON or _RustCompiledPattern is None:
+            if self.backend == "rust":
+                raise RuntimeError("Rust backend requested but unavailable for this language/environment.")
+            return False
+        if isinstance(self.processor, PythonProcessor) and self.processor._has_custom_pruners:
+            return self.backend == "rust"
+        return True
+
     def compile_code(self, code: str, name: str | None = None) -> LeafPattern:
         """
         Compiles a raw pattern string into an executable LeafPattern wrapping a Pushdown Automaton.
@@ -61,6 +82,27 @@ class PatternCompiler:
 
         pattern_name = name if name is not None else "unnamed"
         logger.debug(f"Compiling pattern code for '{pattern_name}'")
+        if self._should_use_rust() and _RustCompiledPattern is not None:
+            prune_ann = (
+                self.processor.prune_type_annotations
+                if isinstance(self.processor, PythonProcessor)
+                else True
+            )
+            rust_pat = _RustCompiledPattern(
+                code,
+                name=pattern_name,
+                catalog=self.catalog._rust_catalog,
+                prune_type_annotations=prune_ann,
+            )
+            return LeafPattern(
+                name=pattern_name,
+                pda=None,
+                processor=self.processor,
+                catalog=self.catalog,
+                _rust_pattern=rust_pat,
+                _pattern_code=code,
+            )
+
         tree = self.processor.generate_tree_from_code(code)
         pda = self.processor.create_pda(tree, catalog=self.catalog)
         return LeafPattern(
@@ -80,6 +122,10 @@ class PatternCompiler:
 
         pattern_name = name if name is not None else path.name
         logger.debug(f"Compiling pattern file '{path}' as '{pattern_name}'")
+        if self._should_use_rust() and _RustCompiledPattern is not None:
+            code = path.read_text(encoding="utf-8")
+            return self.compile_code(code, name=pattern_name)
+
         tree = self.processor.generate_tree_from_file(str(path))
         pda = self.processor.create_pda(tree, catalog=self.catalog)
         return LeafPattern(
@@ -162,7 +208,7 @@ class PatternCompiler:
             )
 
         if lang is not None:
-            compiler = PatternCompiler(language=lang, catalog=self.catalog)
+            compiler = PatternCompiler(language=lang, catalog=self.catalog, backend=self.backend)
             return compiler.compile_json(pattern_json)
 
         # Composite node

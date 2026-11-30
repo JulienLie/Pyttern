@@ -6,7 +6,7 @@ import glob
 import os
 from pathlib import Path
 import sys
-from typing import Any
+from typing import Literal
 
 from loguru import logger
 
@@ -14,7 +14,13 @@ from pyttern.pattern import MatchResult, PatternCompiler
 from pyttern.pytternfsm.python.match_set import MatchSet
 from pyttern.subpattern.catalog import SubPatternCatalog
 
-from .language_processors import BaseProcessor, Languages, determine_language, get_processor
+from .language_processors import (
+    BaseProcessor,
+    Languages,
+    PythonProcessor,
+    determine_language,
+    get_processor,
+)
 
 
 class PytternMatcher:
@@ -33,6 +39,8 @@ class PytternMatcher:
         match_details: bool = False,
         stop_at_first: bool | None = None,
         catalog: SubPatternCatalog | None = None,
+        prune_type_annotations: bool = True,
+        backend: Literal["auto", "rust", "antlr"] = "auto",
     ) -> None:
         """Initialize the matcher coordinator.
 
@@ -40,6 +48,8 @@ class PytternMatcher:
             match_details: If True, returns detailed match records and bindings.
             stop_at_first: If True, stops simulation immediately on first match.
             catalog: Optional subpattern catalog to use.
+            prune_type_annotations: Whether to prune type annotations from parse trees.
+            backend: Matching backend ('auto', 'rust', or 'antlr').
         """
         self.match_details = match_details
         if not match_details:
@@ -48,7 +58,14 @@ class PytternMatcher:
             self.stop_at_first = bool(stop_at_first) if stop_at_first is not None else False
 
         self.catalog = catalog if catalog is not None else SubPatternCatalog()
-        self._language_processors: dict[Languages, BaseProcessor] = {lang: get_processor(lang) for lang in Languages}
+        self.prune_type_annotations = prune_type_annotations
+        self.backend: Literal["auto", "rust", "antlr"] = backend
+        self._language_processors: dict[Languages, BaseProcessor] = {
+            lang: PythonProcessor(prune_type_annotations=prune_type_annotations)
+            if lang == Languages.PYTHON
+            else get_processor(lang)
+            for lang in Languages
+        }
         self._extension_to_processor: dict[str, BaseProcessor] = {}
         for processor in self._language_processors.values():
             for ext in processor.get_language_extensions():
@@ -87,7 +104,21 @@ class PytternMatcher:
             bool | tuple[bool, MatchResult]: Match result or tuple of (matched, MatchResult).
         """
         logger.info(f"Starting match for pattern '{pattern_path}' on code '{code_path}' with language '{lang}'")
-        compiler = PatternCompiler(language=lang, catalog=self.catalog)
+        processor: BaseProcessor | str | Languages
+        if isinstance(lang, BaseProcessor):
+            processor = lang
+        elif isinstance(lang, Languages) and lang in self._language_processors:
+            processor = self._language_processors[lang]
+        elif isinstance(lang, str):
+            try:
+                lang_enum = Languages(lang.lower())
+                processor = self._language_processors.get(lang_enum, lang)
+            except ValueError:
+                processor = lang
+        else:
+            processor = lang
+
+        compiler = PatternCompiler(language=processor, catalog=self.catalog, backend=self.backend)
         compiled_pattern = compiler.compile(pattern_path)
 
         match_result = compiled_pattern.matches(code_path, stop_at_first=self.stop_at_first)
@@ -129,7 +160,7 @@ class PytternMatcher:
             if not processor:
                 processor = self._language_processors[Languages.PYTHON]
 
-            compiler = PatternCompiler(language=processor, catalog=self.catalog)
+            compiler = PatternCompiler(language=processor, catalog=self.catalog, backend=self.backend)
             compiled_patterns[p_path] = compiler.compile(p_path)
 
         # Parse each target code file once per code file, and match against pre-compiled patterns (O(N))
@@ -162,6 +193,7 @@ def match_files(
     match_details: bool = False,
     stop_at_first: bool = True,
     catalog: SubPatternCatalog | None = None,
+    prune_type_annotations: bool = True,
 ) -> bool | tuple[bool, MatchSet]:
     """Helper function to execute pattern matching against files on disk.
 
@@ -172,6 +204,7 @@ def match_files(
         match_details: If True, returns match details.
         stop_at_first: If True, stops on first match.
         catalog: Optional subpattern catalog.
+        prune_type_annotations: Whether to prune type annotations from parse trees.
 
     Returns:
         bool | tuple[bool, MatchSet]: Match boolean result, or tuple of (bool, matches) if match_details is True.
@@ -190,7 +223,12 @@ def match_files(
         if pattern_lang is None:
             raise ValueError(f"Could not determine language for pattern '{pattern_path}' or code '{code_path}'.")
         lang = pattern_lang
-    matcher = PytternMatcher(match_details, stop_at_first, catalog=catalog)
+    matcher = PytternMatcher(
+        match_details,
+        stop_at_first,
+        catalog=catalog,
+        prune_type_annotations=prune_type_annotations,
+    )
     if match_details:
         match_out = matcher.match(pattern_path, code_path, lang)
         if isinstance(match_out, tuple):
@@ -272,6 +310,11 @@ def main() -> None:
         default=0,
         help="Increase output verbosity (e.g., -v for DEBUG, -vv for TRACE)",
     )
+    parser.add_argument(
+        "--no-prune-types",
+        action="store_true",
+        help="Disable type annotation pruning to preserve type annotations in parse trees.",
+    )
 
     parser.add_argument("pattern", nargs="?", help="Pattern file path or glob pattern.")
     parser.add_argument("code", nargs="?", help="Code file path or glob pattern.")
@@ -299,7 +342,12 @@ def main() -> None:
             else:
                 logger.warning(f"No subpatterns found in '{sub_pyttern}'")
 
-    matcher = PytternMatcher(match_details=args.details, stop_at_first=args.stop_first, catalog=catalog)
+    matcher = PytternMatcher(
+        match_details=args.details,
+        stop_at_first=args.stop_first,
+        catalog=catalog,
+        prune_type_annotations=not args.no_prune_types,
+    )
 
     if "*" in args.pattern or "*" in args.code:
         results = matcher.match_wildcards(args.pattern, args.code)

@@ -20,3 +20,5 @@ CLAUDE.md
 .gemini/
 GLOSSARY.md
 docs/
+/target/
+pyttern/_rust*.so

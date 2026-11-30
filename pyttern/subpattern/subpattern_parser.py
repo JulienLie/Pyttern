@@ -15,8 +15,8 @@ from .subpattern_visitor import SubPattern_Visitor
 from ..antlr.python import Python3Parser
 from ..antlr.python.Python3Lexer import Python3Lexer
 from ..language_processors.languages import Languages
+from ..language_processors.tree_pruner import TreePruner
 from ..pyttern_error_listener import Python3ErrorListener
-from ..pytternfsm.python.tree_pruner import TreePruner
 
 if TYPE_CHECKING:
     from .catalog import SubPatternCatalog

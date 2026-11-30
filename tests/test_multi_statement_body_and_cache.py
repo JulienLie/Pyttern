@@ -153,7 +153,7 @@ def run():
 
 
 def test_catalog_cache_isolation_by_call_id(catalog):
-    compiler = PatternCompiler(Languages.PYTHON, catalog=catalog)
+    compiler = PatternCompiler(Languages.PYTHON, catalog=catalog, backend="antlr")
     # Clear cache before compiling to observe freshly cached call-site entries
     catalog.clear_cache()
     pattern = compiler.compile("""

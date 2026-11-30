@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import os
 from abc import ABC
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional, Sequence, Union
 
+from antlr4.ParserRuleContext import ParserRuleContext
+from antlr4.tree.Tree import Tree
+
 from pyttern.language_processors.base_processor_interface import BaseProcessor
-from pyttern.pattern.compiled import CompiledPattern
+from pyttern.pattern.compiled import CompiledPattern, LeafPattern
 from pyttern.pattern.result import MatchResult
 
 
@@ -38,6 +43,35 @@ class CompositePattern(CompiledPattern, ABC):
         if self.children:
             return self.children[0].processor
         return None
+
+    def _uses_rust_fast_path(self) -> bool:
+        if not self.children:
+            return False
+        for child in self.children:
+            if isinstance(child, LeafPattern):
+                if not child.uses_rust:
+                    return False
+            elif isinstance(child, CompositePattern):
+                if not child._uses_rust_fast_path():
+                    return False
+            else:
+                return False
+        return True
+
+    def _resolve_target(self, target: Any) -> Any:
+        if isinstance(target, (ParserRuleContext, Tree)):
+            return target
+        if self._uses_rust_fast_path():
+            if isinstance(target, Path):
+                return target.read_text(encoding="utf-8")
+            if isinstance(target, str):
+                if "\n" not in target and os.path.isfile(target):
+                    return Path(target).read_text(encoding="utf-8")
+                return target
+            raise TypeError(
+                f"Target must be a CST node, file path, or code string, got {type(target).__name__}"
+            )
+        return super()._resolve_target(target)
 
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}(name={self.name!r}, children={list(self.children)!r})"

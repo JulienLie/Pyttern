@@ -16,6 +16,7 @@ from ..pyttern_error_listener import Python3ErrorListener
 from ..pytternfsm.PDA import PDA
 from ..pytternfsm.python.python_to_pda import Python_to_PDA
 from ..pytternfsm.python.tree_pruner import TreePruner
+from .type_annotation_pruner import TreePrunerPipeline, TypeAnnotationPruner
 
 if TYPE_CHECKING:
     from ..Pyttern_listener import ConsolePytternListener
@@ -27,6 +28,72 @@ class PythonProcessor(BaseProcessor):
     """
     Language processor implementation for Python source and Pyttern pattern files.
     """
+
+    def __init__(
+        self,
+        prune_type_annotations: bool = True,
+        pruners: list[Any] | TreePrunerPipeline | None = None,
+    ) -> None:
+        """Initialize Python processor with pruning configuration.
+
+        Args:
+            prune_type_annotations: Whether to prune type annotations by default.
+            pruners: Custom ordered pipeline of parse tree visitors.
+        """
+        if getattr(self, "_initialized", False) and pruners is None and prune_type_annotations is True:
+            return
+        self._prune_type_annotations = prune_type_annotations
+        self._has_custom_pruners = pruners is not None
+        if pruners is not None:
+            if isinstance(pruners, TreePrunerPipeline):
+                self._pipeline = pruners
+            else:
+                self._pipeline = TreePrunerPipeline(pruners)
+        else:
+            self._pipeline = self._build_default_pipeline(prune_type_annotations)
+        self._initialized = True
+
+    @classmethod
+    def _build_default_pipeline(cls, prune_type_annotations: bool = True) -> TreePrunerPipeline:
+        """Construct the default pruner pipeline based on active configuration flags."""
+        pipeline = TreePrunerPipeline()
+        if prune_type_annotations:
+            pipeline.add_pruner(TypeAnnotationPruner())
+        pipeline.add_pruner(TreePruner())
+        return pipeline
+
+    @property
+    def pruners(self) -> list[Any]:
+        """Return the active list of pruners in the pipeline."""
+        return self._pipeline.pruners
+
+    @pruners.setter
+    def pruners(self, value: list[Any]) -> None:
+        """Set a new list of pruners in the pipeline."""
+        self._has_custom_pruners = True
+        self._pipeline = TreePrunerPipeline(value)
+
+    @property
+    def prune_type_annotations(self) -> bool:
+        """Whether type annotation pruning is enabled."""
+        return self._prune_type_annotations
+
+    @prune_type_annotations.setter
+    def prune_type_annotations(self, value: bool) -> None:
+        """Enable or disable type annotation pruning."""
+        self._prune_type_annotations = value
+        self._pipeline = self._build_default_pipeline(value)
+
+    def prune_tree(self, tree: ParserRuleContext | Tree) -> ParserRuleContext | Tree:
+        """Prune an ANTLR parse tree using the configured pruner pipeline.
+
+        Args:
+            tree: Root parse tree node.
+
+        Returns:
+            ParserRuleContext | Tree: Pruned parse tree.
+        """
+        return self._pipeline.visit(tree)
 
     def generate_tree_from_code(self, code: str) -> ParserRuleContext | Tree:
         """
@@ -63,7 +130,7 @@ class PythonProcessor(BaseProcessor):
         py_parser.addErrorListener(error_listener)
 
         tree = py_parser.file_input()
-        pruned_tree: ParserRuleContext | Tree = TreePruner().visit(tree)
+        pruned_tree: ParserRuleContext | Tree = self.prune_tree(tree)
         return pruned_tree
 
     def generate_tree_from_file(self, file: str | Path) -> ParserRuleContext | Tree:

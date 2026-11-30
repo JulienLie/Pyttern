@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/pyttern-core", "crates/pyttern-py"]
+resolver = "2"

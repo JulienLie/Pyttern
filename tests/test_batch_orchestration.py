@@ -146,7 +146,7 @@ class TestBatchWildcardMatchingOrchestration:
         c2 = tmp_path / "c2.py"
         c2.write_text("x = 2\n")
 
-        matcher = PytternMatcher(match_details=False)
+        matcher = PytternMatcher(match_details=False, backend="antlr")
         py_processor = matcher._get_processor_for_file(str(c1))
 
         with patch.object(py_processor, "generate_tree_from_file", wraps=py_processor.generate_tree_from_file) as spy_parse:

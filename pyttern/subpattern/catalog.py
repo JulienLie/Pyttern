@@ -11,6 +11,12 @@ from .SubPattern import BaseSubPattern, SubPatternCallContext
 if TYPE_CHECKING:
     from ..language_processors.languages import Languages
     from ..language_processors.base_processor_interface import BaseProcessor
+    from .._rust import RustCatalog as _RustCatalogType
+
+try:
+    from .._rust import RustCatalog as _RustCatalog
+except ImportError:
+    _RustCatalog = None  # type: ignore[assignment,misc]
 
 
 
@@ -25,6 +31,9 @@ class SubPatternCatalog:
     def __init__(self) -> None:
         self._subpatterns: dict[str, BaseSubPattern] = {}
         self._compiled_cache: dict[tuple[str, Any], dict[str, Any]] = {}
+        self._rust_catalog: _RustCatalogType | None = (
+            _RustCatalog() if _RustCatalog is not None else None
+        )
 
     def register(self, subpattern: BaseSubPattern, override: bool = True) -> None:
         """
@@ -98,6 +107,8 @@ class SubPatternCatalog:
         """
         self._subpatterns.clear()
         self._compiled_cache.clear()
+        if self._rust_catalog is not None:
+            self._rust_catalog.clear()
 
     @staticmethod
     def _extract_context_type(context: Any) -> type | None:
@@ -187,9 +198,15 @@ class SubPatternCatalog:
         from ..language_processors.languages import Languages
 
         lang = language if language is not None else Languages.PYTHON
-        return parse_subpattern_from_string(
+        parsed = parse_subpattern_from_string(
             code, language=lang, override=override, catalog=self
         )
+        if lang == Languages.PYTHON and self._rust_catalog is not None:
+            try:
+                self._rust_catalog.load_string(code, override_existing=override)
+            except Exception as exc:
+                logger.debug(f"RustCatalog.load_string skipped due to parse error: {exc}")
+        return parsed
 
     def load_file(
         self,
@@ -209,6 +226,12 @@ class SubPatternCatalog:
         from ..language_processors.languages import Languages
 
         lang = language if language is not None else Languages.PYTHON
-        return parse_subpattern_from_file(
+        parsed = parse_subpattern_from_file(
             file, language=lang, override=override, catalog=self
         )
+        if lang == Languages.PYTHON and self._rust_catalog is not None:
+            try:
+                self._rust_catalog.load_file(str(file), override_existing=override)
+            except Exception as exc:
+                logger.debug(f"RustCatalog.load_file skipped due to parse error: {exc}")
+        return parsed

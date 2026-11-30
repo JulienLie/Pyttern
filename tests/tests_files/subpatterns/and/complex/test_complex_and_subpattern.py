@@ -32,7 +32,9 @@ def test_double_def_ok(catalog):
     pattern_path = Path(__file__).parent / "double_def.pyt"
     code_path = Path(__file__).parent / "double_def_ok.py"
 
-    res, det = match_files(pattern_path, code_path, match_details=True, catalog=catalog)
+    res, det = match_files(
+        pattern_path, code_path, match_details=True, catalog=catalog, prune_type_annotations=False
+    )
     assert res, det
 
 
@@ -40,7 +42,9 @@ def test_double_def_nok(catalog):
     pattern_path = Path(__file__).parent / "double_def.pyt"
     code_path = Path(__file__).parent / "double_def_nok.py"
 
-    res, det = match_files(pattern_path, code_path, match_details=True, catalog=catalog)
+    res, det = match_files(
+        pattern_path, code_path, match_details=True, catalog=catalog, prune_type_annotations=False
+    )
     assert not res, det
 
 
@@ -48,5 +52,7 @@ def test_simple_def_nok(catalog):
     pattern_path = Path(__file__).parent / "double_def.pyt"
     code_path = Path(__file__).parent / "simple_def_nok.py"
 
-    res, det = match_files(pattern_path, code_path, match_details=True, catalog=catalog)
+    res, det = match_files(
+        pattern_path, code_path, match_details=True, catalog=catalog, prune_type_annotations=False
+    )
     assert not res, det

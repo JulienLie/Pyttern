@@ -20,19 +20,43 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
+      with:
+        path: Pyttern
+    - uses: actions/checkout@v4
+      with:
+        repository: JulienLie/tree-sitter-pyttern
+        path: tree-sitter-pyttern
+    - name: Set up Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        components: rustfmt, clippy
     - name: Set up Python 3.11
-      uses: actions/setup-python@v3
+      uses: actions/setup-python@v5
       with:
         python-version: "3.11"
     - name: Install dependencies
+      working-directory: Pyttern
       run: |
         python -m pip install --upgrade pip
         pip install poetry
         poetry install --with test
+    - name: Rust format, clippy, and unit tests
+      working-directory: Pyttern
+      run: |
+        cargo fmt --all -- --check
+        PYO3_PYTHON="$(poetry env info --executable)" cargo clippy --workspace --all-targets -- -D warnings
+        cargo test --workspace
+    - name: Build pyttern._rust extension
+      working-directory: Pyttern
+      run: |
+        PYO3_PYTHON="$(poetry env info --executable)" cargo build --release -p pyttern-py
+        cp target/release/lib_rust.so pyttern/_rust.so
     - name: Type check with mypy
+      working-directory: Pyttern
       run: |
         poetry run mypy pyttern/
     - name: Test with pytest
+      working-directory: Pyttern
       run: |
         poetry run pytest tests/*

@@ -23,7 +23,9 @@ class BaseProcessor:
 
     _instances: dict[type, BaseProcessor] = {}
 
-    def __new__(cls) -> BaseProcessor:
+    def __new__(cls, *args: Any, **kwargs: Any) -> BaseProcessor:
+        if args or kwargs:
+            return super(BaseProcessor, cls).__new__(cls)
         if cls not in BaseProcessor._instances:
             BaseProcessor._instances[cls] = super(BaseProcessor, cls).__new__(cls)
         return BaseProcessor._instances[cls]
