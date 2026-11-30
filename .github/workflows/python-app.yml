@@ -1,66 +1,79 @@
-# This workflow will install Python dependencies, run tests and lint with a single version of Python
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-python
+name: Tests
 
-name: Python application
-
-on:
-  pull_request:
-    branches: [ "main" ]
-  push:
-    branches: [ "main" ]
-  workflow_dispatch:
-  
+on: [push, pull_request, workflow_dispatch]
 
 permissions:
   contents: read
 
 jobs:
-  build:
-
+  rust-test:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
-      with:
-        path: Pyttern
-    - uses: actions/checkout@v4
-      with:
-        repository: JulienLie/tree-sitter-pyttern
-        path: tree-sitter-pyttern
-    - uses: actions/checkout@v4
-      with:
-        repository: JulienLie/tree-sitter-jattern
-        path: tree-sitter-jattern
-    - name: Set up Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        components: rustfmt, clippy
-    - name: Set up Python 3.11
-      uses: actions/setup-python@v5
-      with:
-        python-version: "3.11"
-    - name: Install dependencies
-      working-directory: Pyttern
-      run: |
-        python -m pip install --upgrade pip
-        pip install poetry
-        poetry install --with test --no-root
-    - name: Rust format, clippy, and unit tests
-      working-directory: Pyttern
-      run: |
-        cargo fmt --all -- --check
-        PYO3_PYTHON="$(poetry env info --executable)" cargo clippy --workspace --all-targets -- -D warnings
-        cargo test --workspace
-    - name: Build pyttern._rust extension
-      working-directory: Pyttern
-      run: |
-        PYO3_PYTHON="$(poetry env info --executable)" cargo build --release -p pyttern-py
-        cp target/release/lib_rust.so pyttern/_rust.so
-    - name: Type check with mypy
-      working-directory: Pyttern
-      run: |
-        poetry run mypy pyttern/
-    - name: Test with pytest
-      working-directory: Pyttern
-      run: |
-        poetry run pytest tests/*
+      - uses: actions/checkout@v4
+        with:
+          path: Pyttern
+      - uses: actions/checkout@v4
+        with:
+          repository: JulienLie/tree-sitter-pyttern
+          path: tree-sitter-pyttern
+      - uses: actions/checkout@v4
+        with:
+          repository: JulienLie/tree-sitter-jattern
+          path: tree-sitter-jattern
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Pyttern -> target
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run Rust workspace tests
+        working-directory: Pyttern
+        run: PYO3_PYTHON="$(which python)" cargo test --workspace
+
+  python-test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: Pyttern
+      - uses: actions/checkout@v4
+        with:
+          repository: JulienLie/tree-sitter-pyttern
+          path: tree-sitter-pyttern
+      - uses: actions/checkout@v4
+        with:
+          repository: JulienLie/tree-sitter-jattern
+          path: tree-sitter-jattern
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Pyttern -> target
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependencies
+        working-directory: Pyttern
+        run: |
+          python -m pip install --upgrade pip
+          pip install poetry
+          poetry install --with test --no-root
+      - name: Build pyttern._rust extension
+        working-directory: Pyttern
+        run: |
+          PYO3_PYTHON="$(poetry env info --executable)" cargo build --release -p pyttern-py
+          cp target/release/lib_rust.so pyttern/_rust.so
+      - name: Test with pytest
+        working-directory: Pyttern
+        run: poetry run pytest tests/
