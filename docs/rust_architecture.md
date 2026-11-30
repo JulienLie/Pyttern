@@ -12,16 +12,16 @@ Pyttern/
 ├── pyproject.toml              # maturin PEP 517 build backend for `pyttern._rust`
 ├── crates/
 │   ├── pyttern-core/           # Pure Rust engine (zero Python/HTTP deps; WASM-ready)
-│   ├── pyttern-py/             # PyO3 wrapper exposing `pyttern._rust`
+│   ├── pyttern-py/             # Direct PyO3 `#[pyclass]` bindings exposing `pyttern._rust`
 │   └── pyttern-web/            # Axum HTTP server preserving `swagger_template.yml`
 └── pyttern/
-    ├── __init__.py             # Thin public re-exports backed by `pyttern._rust`
+    ├── __init__.py             # Direct re-exports from `pyttern._rust` + `match_files`
     ├── _rust.pyi               # PEP 484 type stubs for `pyttern._rust`
     ├── editor_support.py       # Code completions + Rust syntax diagnostics (`validate_syntax`)
     ├── main.py                 # `pyttern` & `pytternweb` CLI entrypoints
     ├── language_processors/    # Minimal `Languages` enum & file/code language detection
-    ├── pattern/                # Thin `PatternCompiler`, `LeafPattern`, `CompositePattern`, `MatchResult`
-    ├── subpattern/             # Thin `SubPatternCatalog` & `.myt` descriptor wrapper
+    ├── pattern/                # Direct re-exports of Rust pattern, compiler, & result `#[pyclass]` types
+    ├── subpattern/             # Direct re-exports of Rust `SubPatternCatalog` & `ParsedSubPatternInfo`
     └── visualizer/             # Graphviz PDF visualizers (`pda_visualizer`, `pt_visualizer`, `pytterngraph_cli`)
         └── web/
             ├── swagger_template.yml  # Canonical OpenAPI 3.0.2 contract
@@ -29,7 +29,7 @@ Pyttern/
 ```
 
 - **`crates/pyttern-core`** has no Python or HTTP dependencies. It links against both local grammar crates (`tree-sitter-pyttern` and `tree-sitter-jattern`) and is structured so a future `crates/pyttern-wasm` crate can compile both Python and Java matching to WebAssembly.
-- **`crates/pyttern-py`** builds `pyttern._rust` via `maturin` / PyO3 and releases the Python GIL (`py.allow_threads`) during matching and `rayon`-parallel batch execution.
+- **`crates/pyttern-py`** directly exposes `Match`, `MatchSet`, `MatchResult`, `CompiledPattern`, `LeafPattern`, `CompositePattern`, `AndPattern`, `OrPattern`, `NotPattern`, `PatternCompiler`, `PytternMatcher`, `SubPatternCatalog`, `ParsedSubPatternInfo`, and `RustNode` as native `#[pyclass]` types under `pyttern._rust` (zero Python wrapper/conversion classes) and releases the Python GIL (`py.allow_threads`) during matching and `rayon`-parallel batch execution.
 - **`crates/pyttern-web`** replaces the legacy Flask application with an `axum` server implementing all 10 `/api/*` endpoints, Swagger UI (`/apidocs/`, `/openapi.yaml`, `/apispec_1.json`), and `pyttern/visualizer/web/dist/` static serving while preserving `swagger_template.yml`.
 
 ---
@@ -61,7 +61,7 @@ Pyttern/
 3. **Java/Jattern Wildcards**: `#`, `#name`, `#*`, `#(m)`, `#(m,n)`, `#<...>`, `# { ... }`, and `#* { ... }` match the legacy Java ANTLR engine across nested blocks, constructors, `try`/`catch`/`finally`, `switch` statement groups, arrays, and variable declarators (`# = 0` matching `arr[] = 0`).
 
 ### Differences & Simplifications
-1. **0% ANTLR & 0% Flask**: `pyttern/antlr/`, `pyttern/simulator/`, `pyttern/pytternfsm/`, `Pyttern_listener.py`, `pyttern_error_listener.py`, and `visualizer/web/application.py` have been removed.
+1. **0% ANTLR, 0% Flask, & Direct PyO3 Classes**: `pyttern/antlr/`, `pyttern/simulator/`, `pyttern/pytternfsm/`, `Pyttern_listener.py`, `pyttern_error_listener.py`, and `visualizer/web/application.py` have been removed. `PatternCompiler`, `CompiledPattern`, `LeafPattern`, `CompositePattern`, `AndPattern`, `OrPattern`, `NotPattern`, `PytternMatcher`, `SubPatternCatalog`, `ParsedSubPatternInfo`, `Match`, `MatchSet`, and `MatchResult` are all native Rust `#[pyclass]` types re-exported directly from `pyttern._rust` with no Python wrapper classes or dict-conversion bridges.
 2. **JSON-Backed Visualizers**: `pda_visualizer.py` and `pt_visualizer.py` render directly from Rust Swagger PDA dicts (`compile_pda_json`) and `ParseTree` dicts (`parse_tree_json`).
 3. **Lightweight Bindings (`RustNode`)**: Variable bindings expose `RustNode` (`.kind`, `.text`, `.start_line`, `.start_col`, `.end_line`, `.end_col`, `.getText()`).
 4. **Formalism Refinements**: Statement `AND` advances by `max_idx + 1`, `?{0,n}` allows 0 items, `?:{m,n}` enforces bounded compound depth, and legacy `.pyh` syntax is removed.

@@ -1,9 +1,22 @@
 from loguru import logger
 
+from ._rust import (
+    AndPattern,
+    CompiledPattern,
+    CompositePattern,
+    LeafPattern,
+    Match,
+    MatchResult,
+    MatchSet,
+    NotPattern,
+    OrPattern,
+    PatternCompiler,
+    PytternMatcher,
+    RustNode,
+    SubPatternCatalog,
+)
 from .language_processors import Languages
-from .main import PytternMatcher, match_files
-from .pattern import CompiledPattern, LeafPattern, MatchResult, PatternCompiler
-from .subpattern import SubPatternCatalog
+from .main import match_files
 
 # Disable library logging by default to avoid stderr spam and formatting overhead
 logger.disable("pyttern")
@@ -16,5 +29,12 @@ __all__ = [
     "PatternCompiler",
     "CompiledPattern",
     "LeafPattern",
+    "CompositePattern",
+    "AndPattern",
+    "OrPattern",
+    "NotPattern",
     "MatchResult",
+    "MatchSet",
+    "Match",
+    "RustNode",
 ]

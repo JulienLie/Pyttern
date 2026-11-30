@@ -1,9 +1,18 @@
-"""Pattern compilation and matching API package backed by Rust."""
+"""Direct Rust pattern compilation & matching bindings from `pyttern._rust`."""
 
-from .compiled import CompiledPattern, LeafPattern
-from .compiler import PatternCompiler
-from .composite import AndPattern, CompositePattern, NotPattern, OrPattern
-from .result import Match, MatchResult, MatchSet
+from pyttern._rust import (
+    AndPattern,
+    CompiledPattern,
+    CompositePattern,
+    LeafPattern,
+    Match,
+    MatchResult,
+    MatchSet,
+    NotPattern,
+    OrPattern,
+    PatternCompiler,
+    RustNode,
+)
 
 __all__ = [
     "PatternCompiler",
@@ -16,4 +25,5 @@ __all__ = [
     "MatchResult",
     "MatchSet",
     "Match",
+    "RustNode",
 ]

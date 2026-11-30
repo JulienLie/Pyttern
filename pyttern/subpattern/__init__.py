@@ -1,5 +1,5 @@
-"""Subpattern catalog package backed by Rust `pyttern._rust.RustCatalog`."""
+"""Direct Rust SubPatternCatalog package."""
 
-from .catalog import SubPatternCatalog
+from pyttern._rust import ParsedSubPatternInfo, SubPatternCatalog
 
-__all__ = ["SubPatternCatalog"]
+__all__ = ["SubPatternCatalog", "ParsedSubPatternInfo"]

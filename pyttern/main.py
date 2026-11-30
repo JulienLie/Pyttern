@@ -1,8 +1,7 @@
-"""Thin Pyttern CLI & matcher coordinator delegating all matching to Rust."""
+"""Pyttern CLI entrypoint & helper re-exports backed directly by Rust (`pyttern._rust`)."""
 from __future__ import annotations
 
 import argparse
-import glob
 import os
 import shutil
 import subprocess
@@ -12,91 +11,8 @@ from typing import Any
 
 from loguru import logger
 
+from pyttern._rust import MatchSet, PytternMatcher, SubPatternCatalog
 from pyttern.language_processors.languages import Languages, determine_language
-from pyttern.pattern import CompiledPattern, MatchResult, MatchSet, PatternCompiler
-from pyttern.subpattern.catalog import SubPatternCatalog
-
-
-class PytternMatcher:
-    """Coordinates compiling and matching patterns against source code via the Rust engine."""
-
-    def __init__(
-        self,
-        match_details: bool = False,
-        stop_at_first: bool | None = None,
-        catalog: SubPatternCatalog | None = None,
-        prune_type_annotations: bool = True,
-    ) -> None:
-        self.match_details = match_details
-        if not match_details:
-            self.stop_at_first = True
-        else:
-            self.stop_at_first = bool(stop_at_first) if stop_at_first is not None else False
-
-        self.catalog = catalog if catalog is not None else SubPatternCatalog()
-        self.prune_type_annotations = prune_type_annotations
-
-    def match(
-        self,
-        pattern_path: str | Path,
-        code_path: str | Path,
-        lang: str | Languages,
-    ) -> bool | tuple[bool, MatchResult]:
-        """Compile a pattern and match it against target code using Rust."""
-        compiler = PatternCompiler(
-            language=lang,
-            catalog=self.catalog,
-            prune_type_annotations=self.prune_type_annotations,
-        )
-        compiled_pattern = compiler.compile(pattern_path)
-        match_result = compiled_pattern.matches(code_path, stop_at_first=self.stop_at_first)
-        if self.match_details:
-            return match_result.matched, match_result
-        return match_result.matched
-
-    def match_wildcards(
-        self,
-        pattern_path: str | Path,
-        code_path: str | Path,
-    ) -> dict[str, dict[str, bool | tuple[bool, MatchResult]]]:
-        """Match files using glob patterns, compiling each pattern once."""
-        ret: dict[str, dict[str, bool | tuple[bool, MatchResult]]] = {}
-        patterns_filespath = sorted(glob.glob(str(pattern_path)))
-        code_filespath = sorted(glob.glob(str(code_path)))
-        logger.info(f"Found {len(patterns_filespath)} pattern(s) and {len(code_filespath)} code file(s).")
-
-        compiled_patterns: dict[str, CompiledPattern] = {}
-        for p_path in patterns_filespath:
-            lang = determine_language(p_path)
-            if lang is None:
-                for c_path in code_filespath:
-                    lang = determine_language(c_path)
-                    if lang is not None:
-                        break
-            if lang is None:
-                lang = Languages.PYTHON
-
-            compiler = PatternCompiler(
-                language=lang,
-                catalog=self.catalog,
-                prune_type_annotations=self.prune_type_annotations,
-            )
-            compiled_patterns[p_path] = compiler.compile(p_path)
-
-        for code_filepath in code_filespath:
-            if determine_language(code_filepath) is None:
-                logger.warning(f"No language found for code file: {code_filepath}, skipping.")
-                continue
-            code_content = Path(code_filepath).read_text(encoding="utf-8")
-            ret[code_filepath] = {}
-            for pattern_filepath, compiled_pattern in compiled_patterns.items():
-                match_result = compiled_pattern.matches(code_content, stop_at_first=self.stop_at_first)
-                if self.match_details:
-                    ret[code_filepath][pattern_filepath] = (match_result.matched, match_result)
-                else:
-                    ret[code_filepath][pattern_filepath] = match_result.matched
-
-        return ret
 
 
 def match_files(
@@ -133,7 +49,7 @@ def match_files(
         if isinstance(match_out, tuple):
             res, det = match_out
             return res, det.matches if det.matches is not None else MatchSet()
-        return match_out, MatchSet()
+        return bool(match_out), MatchSet()
     res_bool = matcher.match(pattern_path, code_path, lang)
     assert isinstance(res_bool, bool)
     return res_bool
@@ -234,7 +150,7 @@ def main() -> None:
         for sub_pyttern in sub_patterns:
             ret = catalog.load_file(sub_pyttern, language=sub_lang)
             if ret:
-                logger.info(f"Loaded {len(ret)} subpattern(s) {ret} from file '{sub_pyttern}'")
+                logger.info(f"Loaded {len(ret)} subpattern(s) {[p.name for p in ret]} from file '{sub_pyttern}'")
             else:
                 logger.warning(f"No subpatterns found in '{sub_pyttern}'")
 

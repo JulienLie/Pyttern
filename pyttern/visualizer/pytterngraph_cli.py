@@ -124,7 +124,7 @@ def main() -> None:
             )
             logger.info(f"Generated {output_pdf}.pdf (Parse Tree)")
         else:
-            pda_dict = json.loads(compile_pda_json(code, lang=lang, catalog=catalog._rust_catalog))
+            pda_dict = json.loads(compile_pda_json(code, lang=lang, catalog=catalog))
             visualize_pda(
                 pda_dict,
                 output_pdf,

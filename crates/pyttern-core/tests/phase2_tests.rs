@@ -130,3 +130,39 @@ fn test_environment_merge_and_disjoint() {
     let conflict = Environment::empty().bind("a", val_2);
     assert!(e1.merge(&conflict, &tree).is_none());
 }
+
+#[test]
+fn test_matcher_match_file_matrix() {
+    use pyttern_core::PytternMatcher;
+
+    let tmp_dir = std::env::temp_dir().join("pyttern_matrix_test");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let p1 = tmp_dir.join("p1.pyt");
+    let p2 = tmp_dir.join("p2.pyt");
+    let c1 = tmp_dir.join("c1.py");
+    let c2 = tmp_dir.join("c2.py");
+    std::fs::write(&p1, "x = ?a\n").unwrap();
+    std::fs::write(&p2, "y = ?b\n").unwrap();
+    std::fs::write(&c1, "x = 10\n").unwrap();
+    std::fs::write(&c2, "y = 20\n").unwrap();
+
+    let mut matcher = PytternMatcher::new(true, None, pyttern_core::SubPatternCatalog::new(), true);
+    let matrix = matcher
+        .match_file_matrix(
+            &[p1.to_string_lossy().into(), p2.to_string_lossy().into()],
+            &[c1.to_string_lossy().into(), c2.to_string_lossy().into()],
+        )
+        .unwrap();
+
+    let row1 = &matrix[c1.to_string_lossy().as_ref()];
+    assert!(row1[p1.to_string_lossy().as_ref()].matched);
+    assert!(!row1[p2.to_string_lossy().as_ref()].matched);
+
+    let row2 = &matrix[c2.to_string_lossy().as_ref()];
+    assert!(!row2[p1.to_string_lossy().as_ref()].matched);
+    assert!(row2[p2.to_string_lossy().as_ref()].matched);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
