@@ -35,19 +35,7 @@ include = [
 ]
 
 [tool.poetry]
-name = "pyttern"
-version = "0.4.12"
-description = ""
-authors = ["julien <julien.lienard@uclouvain.be>"]
-readme = "README.md"
 packages = [{ include = "pyttern" }]
-
-[tool.poetry.dependencies]
-python = ">3.10"
-loguru = "^0.7.2"
-tqdm = "^4.66.5"
-graphviz = "^0.21"
-pyyaml = "^6.0.3"
 
 [tool.poetry.group.test.dependencies]
 pytest = "^9.0.3"
@@ -59,11 +47,6 @@ mypy = "^2.4.0"
 
 [tool.poetry.group.dev.dependencies]
 shiv = "^1.0.8"
-
-[tool.poetry.scripts]
-pyttern = "pyttern.main:main"
-pytternweb = "pyttern.main:run_application"
-pytterngraph = "pyttern.visualizer.pytterngraph_cli:main"
 
 [tool.mypy]
 python_version = "3.12"
@@ -86,3 +69,6 @@ module = [
     "pyttern.language_processors.*",
 ]
 disallow_untyped_defs = true
+
+[tool.pylint.typecheck]
+ignored-modules = ["pyttern._rust"]
