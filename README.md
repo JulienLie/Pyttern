@@ -1,15 +1,25 @@
 # Pyttern
 
-Pyttern is a powerful Python library and toolset designed for advanced pattern matching in source code. It extends Python's syntax to allow for expressive, structural queries that can match complex code patterns across multiple files and languages (Python and Java).
+[![Documentation](https://img.shields.io/badge/docs-GitHub%20Pages-blue.svg)](https://julienlie.github.io/pyttern/)
+[![Python Versions](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg)](https://github.com/JulienLie/pyttern)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+Pyttern is a high-performance Python library and toolset designed for advanced structural pattern matching in source code. It extends standard programming syntax into an expressive query language that matches Abstract Syntax Trees (ASTs) rather than naive text tokens, with support for both **Python** and **Java**.
+
+> 📖 **Full Documentation**: Explore tutorials, comprehensive syntax specifications, and API docs on the [Pyttern Documentation Hub](https://julienlie.github.io/pyttern/).
+
+---
 
 ## Key Features
 
-- **Structural Matching**: Match code based on its Abstract Syntax Tree (AST), not just text.
-- **Rich Wildcards**: Expressive wildcards for matching single elements, sequences, bodies, and containment.
-- **Logical Composition**: Combine patterns using AND, OR, and NOT operators via directory structures, or AND and OR via sub-patterns.
-- **Variable Binding**: Bind matched code elements to names for reuse within the same pattern.
-- **Interactive Debugging**: Web-based visualization to step through the matching process.
-- **Multi-language Support**: Supports both Python and Java.
+- **Structural AST Matching**: Query code based on its parsed AST, unaffected by variable names, formatting, or comments.
+- **Expressive Wildcard Syntax**: Rich matching constructs including anonymous (`?`), named binding (`?x`), ranges (`?{n, m}`), sequences (`?*`), body (`?:`), deep body (`?:*`), and containment (`?<...>`).
+- **Modular Subpatterns & Bodies**: Define reusable subpattern libraries with logical composition (`$&` for AND, `$|` for OR) and supply statement bodies (`?$Name(...): <body>`).
+- **Multi-File & Directory Logic**: Compose file hierarchies with `and/`, `or/`, and `not/` directory structures for complex architectural checks.
+- **Multi-Language Architecture**: Native processors for both **Python** and **Java**.
+- **Interactive & Static Visualization**: Step through matching live with `pytternweb` or export publication-ready Pushdown Automata and Parse Tree graphs with `pytterngraph`.
+
+---
 
 ## Installation
 
@@ -19,7 +29,7 @@ Install Pyttern directly from GitHub:
 pip install git+https://github.com/JulienLie/pyttern.git
 ```
 
-Or for development:
+Or clone for local development:
 
 ```bash
 git clone https://github.com/JulienLie/pyttern.git
@@ -27,132 +37,126 @@ cd pyttern
 pip install -e .
 ```
 
-## Syntax Reference
+---
 
-Pyttern extends standard Python syntax with special wildcard characters (`?`) and sub-pattern operators (`$`).
+## Syntax Quick Reference
 
-| Wildcard | Name | Description |
-|----------|------|-------------|
-| `?` | Simple | Matches exactly 1 element (variable, expression, statement, etc.). |
-| `?name` | Named | Matches 1 element and binds it to `name`. |
-| `?{n, m}` | Range | Matches between `n` and `m` elements in a sequence. |
-| `?*` | Sequence | Matches zero or more elements. |
-| `?:` | Body | Matches a node that has a block/body (e.g., `if`, `for`). |
-| `?:*` | Deep Body | Matches a body at any level of indentation. |
-| `?<...>` | Contains | Matches if the inner pattern is found anywhere within the node. |
-| `?$(...)` | Call | Calls a sub-pattern defined elsewhere. |
+Pyttern extends standard source code syntax with wildcards (`?`) and subpattern operators (`$`):
+
+| Wildcard / Operator | Name | Description |
+|---------------------|------|-------------|
+| `?` | Simple Wildcard | Matches exactly one AST node (statement, expression, variable, etc.). |
+| `?name` | Named Wildcard | Matches one element and binds it to `name`; enforces identity across recurrences. |
+| `?{n, m}` | Range Wildcard | Matches between `n` and `m` sequence elements (e.g., arguments, statements). |
+| `?*` | Sequence Wildcard | Matches zero or more elements in a sequence. |
+| `?:` | Body Wildcard | Matches a node that defines a statement block (e.g. `if`, `for`, `def`). |
+| `?:*` | Deep Body Wildcard | Matches a body nested at any indentation depth. |
+| `?<...>` | Containment Wildcard | Matches if the enclosed sub-expression occurs anywhere inside the node. |
+| `?$Name(args)` | Subpattern Call | Invokes a named subpattern definition with arguments. |
+| `?$Name(args): <body>` | Subpattern with Body | Invocates a subpattern providing caller statement block evaluated within expansion. |
+| `$|` / `$&` | Subpattern OR / AND | Defines branch alternatives (OR) or unordered multi-criteria conjunction (AND). |
+
+---
 
 ## Usage
 
 ### Python API
 
 ```python
-from pyttern import match_files, PytternMatcher
+from pyttern import PytternMatcher, match_files
+from pyttern.pattern import PatternCompiler
+from pyttern.subpattern import SubPatternCatalog
 
-# Simple boolean match
-is_match = match_files("pattern.pyt", "code.py", lang="python")
+# 1. Quick boolean matching
+is_match = match_files("pattern.pyt", "target.py", lang="python")
 
-# Advanced usage with match details
+# 2. Detailed matching with variable bindings
 matcher = PytternMatcher(match_details=True)
-res, details = matcher.match("pattern.pyt", "code.py", lang="python")
+res, details = matcher.match("pattern.pyt", "target.py", lang="python")
+if res:
+    print("Matched variables:", details.bindings)
+
+# 3. Modular compilation with SubPatternCatalog
+catalog = SubPatternCatalog.from_file("library.myt")
+compiler = PatternCompiler(language="python", catalog=catalog)
+compiled_pattern = compiler.compile_file("pattern.pyt")
+result = matcher.match_compiled(compiled_pattern, "target.py")
 ```
 
 ### Command Line Interface
 
 ```bash
 # Basic match
-pyttern pattern.pyt code.py --lang python
+pyttern pattern.pyt target.py --lang python
 
-# Match with detailed output and verbosity
-pyttern pattern.pyt code.py --lang python --details -v
+# Match with detailed variable bindings and verbose output
+pyttern pattern.pyt target.py --lang python --details -v
 
-# Search using glob patterns
+# Batch matching with wildcards / glob patterns
 pyttern "patterns/*.pyt" "src/**/*.py"
 ```
 
-### Web Visualization & Debugging
+### Visual Debugging & Web Interface
 
-Pyttern includes a web-based visualization tool to help you understand and debug how your patterns match against code. It visualizes the underlying Pushdown Automaton (PDA) and its transitions.
+Step through pushdown automaton transitions and inspect parse tree bindings in your browser:
 
 ```bash
 pytternweb
 ```
-*Accessible at `http://localhost:5000`.*
+*Open [http://localhost:5000](http://localhost:5000) to inspect patterns interactively.*
 
-### Static Graph Generation
-
-You can also generate static PDF visualizations of PDAs or Parse Trees using the `pytterngraph` command.
+To generate static PDF diagrams of Pushdown Automata (PDA) or Parse Trees (PT):
 
 ```bash
-# Visualize a pattern as a PDA
+# Pushdown Automaton
 pytterngraph pattern.pyt output_pda --type tpa --font-size 16
 
-# Visualize a Python file as a Parse Tree
-pytterngraph code.py output_pt --type pt --wrap-at 10
+# Parse Tree
+pytterngraph target.py output_pt --type pt --wrap-at 10
 ```
-
-> **Learn more:** Check out the [Visualization Guide](examples/visualization.md) for details on highlighting nodes and formatting graphs.
 
 ---
 
-## Advanced Pattern Logic
+## Pattern Examples
 
-### 1. Directory-based Logic
-Organize your pattern files into specifically named directories to create complex boolean logic:
-- **`and/`**: All patterns in this folder must match.
-- **`or/`**: At least one pattern in this folder must match.
-- **`not/`**: No patterns in this folder should match.
-
-```text
-my_pattern/
-├── and/
-│   ├── check_assign.pyt
-│   └── or/
-│       ├── match_if.pyt
-│       └── match_while.pyt
-```
-
-### 2. Sub-patterns
-Sub-patterns allow you to define reusable blocks of logic with arguments. They support powerful logical operators:
-- `$&`: **AND** (all transformations must match).
-- `$|`: **OR** (one transformation must match).
-
-**Example Definition:**
-```python
-$|Incr(?x)
-$# aug
-?x += 1
-$# add
-?x = ?x + 1
-```
-
-> Learn more about modular patterns in the [Sub-patterns Guide](examples/subpatterns.md).
-
----
-
-## Examples
-
-### Matching assignments in a loop
-Matches a variable being assigned and then having `.append()` called on it.
-
-**Pattern:**
+### 1. Matching Variable Append in a Loop
 ```python
 for ? in ?:
-    ?name = ?
-    ?name.append(?)
+    ?item = ?
+    ?item.append(?)
 ```
 
-### Deep body matching
-Matches any function that contains a `return` statement at any level of nesting.
-
-**Pattern:**
+### 2. Deep Body Containment
+Matches any function definition containing a return statement at any nesting level:
 ```python
 def ?():
     ?:*
         return ?
 ```
 
-> **View more:** Check out the [examples/](examples/) directory for comprehensive guides.
+### 3. Subpattern with Body
+Matches custom resource acquisition or retry blocks by supplying caller statements into the subpattern's expansion:
+```python
+# Definition in library.myt:
+$|WithLock(?lock)
+$# lock_context
+with ?lock:
+    ?:body
 
-## Contributing
-Detailed tests and edge cases are located in the `tests/` folder. Contributions and feedback are welcome!
+# Calling pattern:
+?$WithLock(?mu):
+    critical_data.update(?val)
+```
+
+---
+
+## Documentation & Learning More
+
+- [Wildcards Guide](examples/wildcards.md): In-depth breakdown and multi-language examples.
+- [Subpatterns Guide](examples/subpatterns.md): Modular composition, boolean operators, and body scoping.
+- [Visualization Guide](examples/visualization.md): Detailed CLI options and configuration examples for graph output.
+- [GitHub Pages Portal](https://julienlie.github.io/pyttern/): Comprehensive user guide, tutorials, and full Python API reference.
+
+## License
+
+Pyttern is distributed under the [MIT License](LICENSE).

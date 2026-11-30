@@ -4,6 +4,12 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
+    inputs:
+      deploy_docs_only:
+        description: "Deploy documentation only (skip version bump and Docker build)"
+        type: boolean
+        default: false
 
 env:
   REGISTRY: ghcr.io
@@ -39,6 +45,7 @@ jobs:
   build:
     name: Bump version, release and publish Docker
     needs: test
+    if: inputs.deploy_docs_only != true && !contains(github.event.head_commit.message, '[docs-only]') && !contains(github.event.head_commit.message, '[skip version]')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -124,3 +131,48 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  deploy-docs:
+    name: Build and deploy documentation to GitHub Pages
+    needs: [test, build]
+    if: always() && needs.test.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: "pages"
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install poetry
+          poetry install --with docs
+
+      - name: Build documentation with MkDocs
+        run: |
+          poetry run mkdocs build --strict
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

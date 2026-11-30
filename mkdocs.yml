@@ -1,0 +1,98 @@
+site_name: Pyttern
+site_description: "Structural code pattern matching engine for Python and Java"
+site_author: "Julien Lienard"
+repo_name: "JulienLie/pyttern"
+repo_url: "https://github.com/JulienLie/pyttern"
+
+exclude_docs: |
+  adr/**
+  agents/**
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: "Switch to dark mode"
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: "Switch to light mode"
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.indexes
+    - content.code.copy
+    - content.code.annotate
+    - search.suggest
+    - search.highlight
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [.]
+          options:
+            docstring_style: google
+            show_source: false
+            show_root_heading: true
+            show_root_toc_entry: false
+            heading_level: 2
+
+hooks:
+  - scripts/prepare_docs.py
+
+markdown_extensions:
+  - admonition
+  - pymdownx.details
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.tabbed:
+      alternate_style: true
+  - toc:
+      permalink: true
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - Quickstart: getting-started/quickstart.md
+      - Installation: getting-started/installation.md
+  - Syntax & Semantics:
+      - AST Matching Concepts: syntax/overview.md
+      - Wildcards Reference: syntax/wildcards.md
+      - Subpatterns & Bodies: syntax/subpatterns.md
+      - Directory-Based Logic: syntax/directory-logic.md
+  - Language Support:
+      - Python: languages/python.md
+      - Java: languages/java.md
+  - Tools & Visualization:
+      - CLI Reference: tools/cli.md
+      - Interactive & Graph Debugging: tools/visualization.md
+  - Examples:
+      - Wildcard Patterns: examples/wildcards.md
+      - Subpattern Composition: examples/subpatterns.md
+      - Visualizing Automata: examples/visualization.md
+  - Python API Reference:
+      - Overview: api/index.md
+      - PytternMatcher: api/matcher.md
+      - PatternCompiler & CompiledPattern: api/compiler.md
+      - SubPatternCatalog: api/catalog.md
+      - MatchResult & MatchSet: api/result.md

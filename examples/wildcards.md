@@ -1,225 +1,187 @@
-# Pyttern Examples
+# Wildcards & Pattern Syntax Guide
 
-This document provides detailed examples of Pyttern's syntax and features. Each section shows a **Pyttern** pattern file and the corresponding **Code** it is designed to match.
-
-## Table of Contents
-1. [Simple Wildcard (`?`)](#simple-wildcard-)
-2. [Range Wildcard (`?{n, m}`)](#range-wildcard-nm)
-3. [Sequence Wildcard (`?*`)](#sequence-wildcard-)
-4. [Named Wildcard (`?name`)](#named-wildcard-name)
-5. [Body Wildcard (`?:`)](#body-wildcard-)
-6. [Deep Body Wildcard (`?:*`)](#deep-body-wildcard-)
-7. [Containment Wildcard (`?<...>`)](#containment-wildcard-)
-8. [Combining Wildcards](#combining-wildcards)
-9. [Directory-Based Logic](#directory-based-logic)
+Pyttern extends programming language syntax with special wildcard characters and scoping operators. Because matching operates on the Abstract Syntax Tree (AST), wildcards match syntactic constructs (expressions, statements, bodies, or identifiers) rather than raw text.
 
 ---
 
-### Simple Wildcard: `?`
-The `?` wildcard matches exactly one element in the AST (a variable, a constant, a statement, etc.).
+## Wildcard Catalog
 
-**Pyttern:**
+| Wildcard | Name | Target Scope | Semantics |
+|----------|------|--------------|-----------|
+| `?` | Simple | Any single AST node | Matches exactly 1 element (identifier, literal, expression, or statement). |
+| `?name` | Named | Any single AST node | Matches 1 element and binds it to `name`. Repeated occurrences require AST equality. |
+| `?{n, m}` | Range | Sequence context | Matches between `n` and `m` consecutive elements (arguments, statements, parameters). |
+| `?*` | Sequence | Sequence context | Matches zero or more consecutive elements. |
+| `?:` | Body | Block parent | Matches a block/body directly under a compound statement (e.g. `if`, `while`, `try`). |
+| `?:*` | Deep Body | Recursive block | Matches a body nested at any indentation level within the node. |
+| `?<...>` | Containment | Expression / Statement | Matches if the enclosed sub-pattern is present anywhere within the current node. |
+| `?$Name(args)`| Subpattern Call | Statement / Expression | Invokes a reusable modular subpattern with arguments. |
+
+---
+
+## Detailed Examples
+
+### 1. Simple Wildcard (`?`)
+Matches exactly one node in the AST without storing its value.
+
+**Python Pattern:**
 ```python
 def ?():
     ? = 0
     return ?
 ```
 
-**Matched Code:**
+**Matched Python Code:**
 ```python
-def foo():
+def calculate():
     x = 0
-    return "bar"
+    return "ok"
+```
+
+**Java Pattern:**
+```java
+public class ? {
+    public int ?() {
+        return ?;
+    }
+}
 ```
 
 ---
 
-### Range Wildcard: `?{n, m}`
-The `?{n, m}` wildcard matches between `n` and `m` elements in a list context (like function arguments or list literals).
+### 2. Named Wildcard (`?name`)
+Binds the matched node to an environment variable. If `?name` appears multiple times, Pyttern enforces that both AST subtrees are structurally equivalent.
 
-**Pyttern:**
+**Python Pattern:**
 ```python
-def foo():
-    lst = [?{3, 5}]
+def ?( ?var ):
+    ?var.process()
+    return ?var
 ```
 
-**Matched Code:**
+**Matched Python Code:**
 ```python
-def foo():
-    lst = [1, 2, 3, 4] # Matches 4 elements, which is between 3 and 5
+def handle(record):
+    record.process()
+    return record
 ```
 
 ---
 
-### Sequence Wildcard: `?*`
-The `?*` wildcard matches zero or more elements. It is often used to skip irrelevant code or match arbitrary argument lists.
+### 3. Range Wildcard (`?{n, m}`)
+Matches a bounded number of elements within a sequence, such as function parameters, call arguments, or statements.
 
-**Pyttern:**
+**Python Pattern:**
 ```python
-def foo(?*):
+def configure():
+    flags = [?{2, 4}]
+```
+
+**Matched Python Code:**
+```python
+def configure():
+    flags = ["debug", "verbose", "profile"] # 3 elements matches ?{2, 4}
+```
+
+---
+
+### 4. Sequence Wildcard (`?*`)
+Matches zero or more elements in a sequence. Essential for ignoring extraneous statements or parameters.
+
+**Python Pattern:**
+```python
+def init(?*):
     ?*
-    a = 0
+    self.ready = True
     ?*
-    return a
 ```
 
-**Matched Code:**
+**Matched Python Code:**
 ```python
-def foo(x, y, z):
-    x = 1
-    y = 2
-    z = 3
-    a = 0
-    if a == 0:
-        return a
-    return a
+def init(host, port, timeout=30):
+    log.info("Starting")
+    self.ready = True
+    self.start_worker()
 ```
 
 ---
 
-### Named Wildcard: `?name`
-The `?name` wildcard matches a single element and binds it to a name. If you use the same name elsewhere in the pattern, it must match the exact same element.
+### 5. Body Wildcard (`?:`)
+Matches a direct child statement block of a compound statement.
 
-**Pyttern:**
+**Python Pattern:**
 ```python
-def foo(?name):
-    ?name.append(0)
-    return ?name
-```
-
-**Matched Code:**
-```python
-def foo(lst):
-    lst.append(0)
-    return lst
-```
-
----
-
-### Body Wildcard: `?:`
-The `?:` wildcard matches a single statement or block that contains a body (like an `if` statement, `for` loop, or `try` block).
-
-**Pyttern:**
-```python
-def foo():
+if ?cond:
     ?:
-        x = 0
-    return x
 ```
 
-**Matched Code:**
+**Matched Python Code:**
 ```python
-def foo():
-    if True:
-        x = 0
-    return x
+if status == 200:
+    data = response.json()
+    save(data)
 ```
 
 ---
 
-### Deep Body Wildcard: `?:*`
-The `?:*` wildcard matches the body of the wildcard at any depth of indentation.
+### 6. Deep Body Wildcard (`?:*`)
+Searches recursively down through nested statement blocks to match target statements regardless of nesting depth.
 
-**Pyttern:**
+**Python Pattern:**
 ```python
-def foo():
+def check_sanity(?):
     ?:*
-        x = 0
-    return x
+        return False
 ```
 
-**Matched Code (Deeply Nested):**
+**Matched Python Code:**
 ```python
-def foo():
-    if condition_a:
-        while condition_b:
-            if condition_c:
-                x = 0
-    return x
-```
-
-**Matched Code (Directly):**
-```python
-def foo():
-    x = 0
-    return x
+def check_sanity(env):
+    if not env.is_valid():
+        while env.has_retry():
+            if env.has_fatal_error():
+                return False
+    return True
 ```
 
 ---
 
-### Containment Wildcard: `?<...>`
-The `?<...>` wildcard matches if the pattern inside the brackets is found anywhere within the current node's subtree.
+### 7. Containment Wildcard (`?<...>`)
+Matches if the enclosed expression or statement appears anywhere inside the enclosing node.
 
-**Pyttern:**
+**Python Pattern:**
 ```python
-def foo(x):
-    y = ?<x>
-    return y
+def worker(?task):
+    ?< ?task.abort() >
 ```
 
-**Matched Code:**
+**Matched Python Code:**
 ```python
-def foo(x):
-    y = (2 * x) + (5 / z) # Matches because 'x' is contained in the expression
-    return y
-```
-
----
-
-### Combining Wildcards
-You can combine multiple wildcards to create powerful structural templates.
-
-**Pyttern:**
-```python
-def ?(?*):
-   ?acc = 0
-   ?:*
-        for ? in ?:
-            ?:*
-                ?acc += ?
-    return ?acc
-```
-
-**Matched Code:**
-```python
-def sum_nested(matrix):
-    total = 0
-    for row in matrix:
-        for val in row:
-            total += val
-    return total
+def worker(job):
+    if condition:
+        try:
+            job.abort()
+        except Exception:
+            pass
 ```
 
 ---
 
-### Directory-Based Logic
-Patterns can be composed using the file system. When passing a directory to the matcher, it interprets folder names as logical operators.
+## Directory-Based Pattern Composition
 
-**Structure:**
+You can compose multiple pattern files into logical conjunctions and disjunctions by structuring them in directory hierarchies:
+
 ```text
-check_logic/
-└── and/
-    ├── has_return.pyt
-    └── or/
-        ├── uses_logging.pyt
-        └── uses_print.pyt
+security_audit/
+├── and/
+│   ├── sanitize_input.pyt
+│   └── or/
+│       ├── execute_query.pyt
+│       └── raw_sql_call.pyt
+└── not/
+    └── admin_override.pyt
 ```
 
-- **`and` folder**: All patterns inside must match.
-- **`or` folder**: At least one pattern inside must match.
-- **`not` folder**: No patterns inside should match.
-
----
-
-## Visualizing Patterns
-You can visualize any of these patterns as a Pushdown Automaton (PDA) to understand how Pyttern matches them:
-
-```bash
-# Save any pattern to a .pyt file, then:
-pytterngraph pattern.pyt output_pda --type tpa
-```
-
-Refer to the [Visualization Guide](visualization.md) for more details.
-
-## More Examples
-You can find hundreds of integration and unit tests in the [tests/tests_files](../tests/tests_files) directory of this repository, covering edge cases and complex scenarios.
+- **`and/`**: Every pattern in this folder must match against the target file.
+- **`or/`**: At least one pattern in this folder must match.
+- **`not/`**: None of the patterns in this folder should match.

@@ -33,6 +33,14 @@ mypy = "^2.4.0"
 [tool.poetry.group.dev.dependencies]
 shiv = "^1.0.8"
 
+[tool.poetry.group.docs.dependencies]
+mkdocs = "^1.6.0"
+mkdocs-material = "^9.5.0"
+mkdocstrings = {extras = ["python"], version = ">=0.28.0"}
+mkdocstrings-python = ">=1.16.0"
+pymdown-extensions = "<12.2"
+mkdocs-gen-files = "^0.5.0"
+
 [build-system]
 requires = ["poetry-core"]
 build-backend = "poetry.core.masonry.api"
@@ -51,7 +59,7 @@ check_untyped_defs = true
 disallow_incomplete_defs = true
 warn_unused_ignores = true
 follow_imports = "silent"
-exclude = ["^pyttern/antlr/python/.*", "^pyttern/antlr/java/.*"]
+exclude = ["^pyttern/antlr/python/.*", "^pyttern/antlr/java/.*", "^scripts/benchmark/results/.*", "^scripts/benchmark/patterns/.*/.*\\.py$"]
 
 [[tool.mypy.overrides]]
 module = [

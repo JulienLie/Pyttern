@@ -1,51 +1,64 @@
-# Visualization Guide
+# Visualization & Debugging Guide
 
-Pyttern provides tools to visualize the internal representation of patterns (Pushdown Automata) and the structure of source code (Parse Trees). These visualizations are essential for debugging complex patterns.
+Pyttern includes visualization tools designed to help understand, inspect, and debug structural patterns and Pushdown Automata (PDAs).
 
-## Tools
+---
 
-### 1. `pytternweb`
-An interactive web interface to step through the matching process. It shows the current state of the PDA and where it is in the source code.
+## 1. Interactive Web Debugger: `pytternweb`
 
-### 2. `pytterngraph`
-A CLI tool to generate PDF graphs of PDAs and Parse Trees.
+The web visualizer provides an interactive simulation canvas where you can step through pattern execution on source code ASTs, observe stack operations, inspect variable bindings, and test subpatterns in real-time.
 
+### Starting the Server
+```bash
+pytternweb
+```
+By default, the server runs at `http://localhost:5000`.
+
+### Key Features
+- **Simulation Stepper**: Move forward and backward through PDA transitions.
+- **AST Node Inspection**: Click on states or transitions to highlight corresponding source code positions.
+- **Variable Binding Table**: Watch named wildcards (`?name`) bind to AST subtrees dynamically.
+- **Transformation Tracking**: See which branch (`$# branch_label`) of an OR subpattern is selected.
+
+---
+
+## 2. Static Graph Generation: `pytterngraph`
+
+The `pytterngraph` CLI compiles patterns or source files into Graphviz graphs rendered as PDF or image files.
+
+### Syntax
 ```bash
 pytterngraph <input_file> <output_name> [options]
 ```
 
-## Graph Customization
+### Graph Types
+- `--type tpa`: Generates a **Pushdown Automaton (PDA)** graph depicting states and transition alphabets.
+- `--type pt`: Generates a **Parse Tree (PT)** graph representing the target source code AST.
 
-The `pytterngraph` tool offers several options to control the appearance of the generated PDF:
+### CLI Flags
 
-### Font Size (`--font-size`)
-Controls the text size in the graph. 
-- In **PDA visualizations**, this parameter changes the size of the **transition labels**. The node numbers remain at a fixed, readable size to keep the graph compact.
-- Default is `14`.
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--type` | `tpa` \| `pt` | `tpa` | Type of graph to generate. |
+| `--lang` | `python` \| `java` | `python` | Target language parser to employ. |
+| `--font-size` | integer | `14` | Font size for transition labels and node text. |
+| `--wrap-at` | integer | `none` | Wraps long linear graphs into multiple rows after `N` nodes. |
+| `--nodes` | string | `all` | Filter node IDs by ranges (e.g. `"0-5,10,15-20"`). |
+| `--config` | filepath | `none` | Path to a YAML configuration file with styling rules. |
 
-### Wrapping (`--wrap-at`)
-For large graphs, use `--wrap-at <N>` to force the graph to wrap into multiple rows after `N` nodes. This is particularly useful for long linear code or patterns.
+---
 
-### Node Filtering (`--nodes`)
-Focus on specific parts of the graph by providing intervals:
-```bash
-pytterngraph pattern.pyt output --nodes "0-5,10,15-20"
-```
+## 3. Advanced Graph Styling via YAML
 
-## Configuration Examples
+For presentations or complex audits, pass a YAML configuration file to customize colors and highlighting:
 
-You can use YAML files to save complex visualization settings. Below are default examples for both Parse Trees and PDAs.
-
-### 1. Parse Tree (PT) Configuration
-Focuses on structural highlighting of AST nodes.
-
-**`pt_config.yaml`:**
+### Parse Tree Configuration (`pt_config.yaml`)
 ```yaml
 type: pt
 lang: python
 font_size: 14
 wrap_at: 10
-nodes: # Only show these node ID ranges
+nodes:
   - "1-20"
   - "50-60"
 highlight:
@@ -55,10 +68,7 @@ highlight:
     color: "orange"
 ```
 
-### 2. PDA (TPA) Configuration
-Focuses on state machine transitions and highlights specific logic paths.
-
-**`tpa_config.yaml`:**
+### Pushdown Automaton Configuration (`tpa_config.yaml`)
 ```yaml
 type: tpa
 lang: python
@@ -68,24 +78,22 @@ nodes:
   - "0-15"
 highlight:
   "5-10":
-    color: "red"
-    self: false # Whether to highlight self-loop transitions
+    color: "crimson"
+    self: false   # Exclude self-loop transitions from highlight
   "12-14":
-    color: "blue"
+    color: "navy"
 ```
 
-**Usage:**
+### Executing with Config
 ```bash
-pytterngraph code.py output --config pt_config.yaml
-pytterngraph pattern.pyt output --config tpa_config.yaml
+pytterngraph pattern.pyt output_pda --config tpa_config.yaml
+pytterngraph code.py output_pt --config pt_config.yaml
 ```
 
-## Visual Differences
+---
 
-### PDA (Pushdown Automaton)
-- **Nodes**: Represent states. The initial state is light blue, and final states are orange.
-- **Edges**: Represent transitions. The label shows the condition (e.g., a node type or wildcard name) and the stack operations.
+## 4. Reading PDA Graph Diagrams
 
-### PT (Parse Tree)
-- **Nodes**: Represent AST nodes (Contexts).
-- **Edges**: Represent the parent-child relationship in the tree.
+- **Blue Node**: Start state of the automaton.
+- **Orange / Double Circle Nodes**: Accepting / match states.
+- **Edge Labels**: Formatted as `condition / stack_action`, describing what token or AST node must be encountered and what symbol is pushed or popped from the PDA stack.
