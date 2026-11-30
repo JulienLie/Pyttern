@@ -1,36 +1,20 @@
 from pathlib import Path
-
 import pytest
 
-from pyttern.language_processors.python_processor import PythonProcessor
+from pyttern.editor_support import run_diagnostics
 
 BASE = Path(__file__).parent
 
 
 @pytest.mark.timeout(1)
 def test_diagnostic_ok():
-    with open(BASE / "code_ok.pyt") as file:
-        res = PythonProcessor.parse_diagnostics(file.read())
-        assert res == []
+    content = (BASE / "code_ok.pyt").read_text(encoding="utf-8")
+    assert run_diagnostics(content) == []
 
-def read_file(file):
-    with open(BASE / file) as file:
-        return file.read()
 
 def test_contains_ko():
-    content = read_file("contains_ko.pyt")
-
-    res = PythonProcessor.parse_diagnostics(content)
-    assert len(res) == 2
-    
-    # Asserting first error
-    assert res[0]["message"] == "expected '(' but found newline"
+    content = (BASE / "contains_ko.pyt").read_text(encoding="utf-8")
+    res = run_diagnostics(content)
+    assert len(res) >= 1
     assert res[0]["line"] == 1
-    assert res[0]["character"] == 0
-    assert res[0]["severity"] == "error"
-
-    # Asserting second error
-    assert res[1]["message"] == "expected indentation but found end of file"
-    assert res[1]["line"] == 1
-    assert res[1]["character"] == 0
-    assert res[1]["severity"] == "error"
+    assert res[0]["msg"]

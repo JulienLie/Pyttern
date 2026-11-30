@@ -1,16 +1,60 @@
+"""Immutable match result containers backed by Rust (`RustMatchResult` / `RustMatch`)."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Optional, Sequence
-from pyttern.pytternfsm.python.match_set import MatchSet
+from typing import Any, Optional
+
+
+@dataclass(frozen=True)
+class Match:
+    """Single PDA simulation match record."""
+
+    n_step: int
+    bindings: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def binding(self) -> dict[str, Any]:
+        return self.bindings
+
+
+@dataclass
+class MatchSet:
+    """Collection of matches recorded during simulation."""
+
+    matches: list[Match] = field(default_factory=list)
+
+    def count(self) -> int:
+        return len(self.matches)
+
+    def __len__(self) -> int:
+        return len(self.matches)
+
+    def __bool__(self) -> bool:
+        return len(self.matches) > 0
+
+
+def _convert_rust_result(res: Any) -> "MatchResult":
+    if getattr(res, "is_composite", False):
+        children = tuple(_convert_rust_result(c) for c in res.children)
+        return MatchResult(
+            matched=bool(res.matched),
+            name=str(res.name),
+            matches=None,
+            children=children,
+        )
+    rust_matches = [Match(n_step=int(m.n_step), bindings=dict(m.bindings)) for m in res.matches]
+    return MatchResult(
+        matched=bool(res.matched),
+        name=str(res.name),
+        matches=MatchSet(rust_matches),
+        children=(),
+    )
 
 
 @dataclass(frozen=True)
 class MatchResult:
-    """
-    An immutable result object produced by matching a pattern against code,
-    containing boolean status, node bindings, and hierarchical child results.
-    """
+    """Immutable result object produced by matching a pattern against code."""
+
     matched: bool
     name: str
     matches: Optional[MatchSet] = None
@@ -24,28 +68,26 @@ class MatchResult:
         return bool(self.matched)
 
     @property
-    def bindings(self) -> list[Any]:
-        """List of binding environments across all recorded matches."""
+    def bindings(self) -> list[dict[str, Any]]:
         if self.matches is not None:
             return [m.bindings for m in self.matches.matches]
         return []
 
     @property
-    def binding(self) -> Optional[Any]:
-        """Convenience property for accessing the bindings of the first match."""
+    def binding(self) -> Optional[dict[str, Any]]:
         if self.matches is not None and self.matches.matches:
             return self.matches.matches[0].bindings
         return None
 
     def count(self) -> int:
-        """Total number of recorded matches across this result and any children."""
         if self.matches is not None:
             return self.matches.count()
         return sum(child.count() for child in self.children)
 
     @property
     def leaf_results(self) -> list[MatchResult]:
-        """Returns all leaf MatchResult instances in depth-first order."""
+        if not self.children and self.matches is not None:
+            return [self]
         if not self.children:
             return [self]
         leaves: list[MatchResult] = []
@@ -54,10 +96,6 @@ class MatchResult:
         return leaves
 
     def __getitem__(self, key: str) -> Any:
-        """
-        Backwards-compatible dictionary subscripting emulation.
-        Core code should prefer direct property access (e.g., result.matched, result.matches).
-        """
         if key in ("matched", "result"):
             return self.matched
         if key == "name":
@@ -71,9 +109,6 @@ class MatchResult:
         raise KeyError(key)
 
     def to_dict(self) -> dict[str, Any]:
-        """
-        Serializes the match result hierarchy into the dictionary format expected by adapters.
-        """
         d: dict[str, Any] = {
             "name": self.name,
             "result": self.matched,

@@ -2,26 +2,31 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
+from pathlib import Path
 from typing import Any
+
 import yaml
 from loguru import logger
-from pyttern.language_processors.languages import Languages
-from pyttern.language_processors import get_processor
+
+from pyttern._rust import compile_pda_json, parse_tree_json
+from pyttern.subpattern.catalog import SubPatternCatalog
 from pyttern.visualizer.pda_visualizer import visualize_pda
 from pyttern.visualizer.pt_visualizer import visualize_parse_tree
-from pyttern.subpattern.subpattern_parser import parse_subpattern_from_file
 
 
 def main() -> None:
     """Parse CLI options and render PDA or Parse Tree diagrams as PDF."""
-    parser = argparse.ArgumentParser(description="Pyttern Graph Tool: Visualize PDA structure or Parse Tree from code/patterns.")
-    parser.add_argument("input", nargs="?", help="Input file (python or pyttern).")
+    parser = argparse.ArgumentParser(
+        description="Pyttern Graph Tool: Visualize PDA structure or Parse Tree from code/patterns."
+    )
+    parser.add_argument("input", nargs="?", help="Input file (python, pyttern, java, or jattern).")
     parser.add_argument("output", nargs="?", help="Output PDF filename.")
     parser.add_argument("--config", help="Path to a YAML configuration file for options.")
-    parser.add_argument("--type", choices=['tpa', 'pt'], help="Type of visualization: tpa (PDA) or pt (Parse Tree).")
-    parser.add_argument("--lang", choices=['python', 'java'], help="Language of the input file.")
+    parser.add_argument("--type", choices=["tpa", "pt"], help="Type of visualization: tpa (PDA) or pt (Parse Tree).")
+    parser.add_argument("--lang", choices=["python", "java"], help="Language of the input file.")
     parser.add_argument("--wrap-at", type=int, help="Number of nodes before wrapping to a new line.")
     parser.add_argument("--nodes", help="Nodes to show (e.g., '0-10,20-30').")
     parser.add_argument("--font-size", type=int, help="Font size for labels.")
@@ -29,7 +34,6 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    # Default values
     options: dict[str, Any] = {
         "input": args.input,
         "output": args.output if args.output else "visualization_output",
@@ -39,38 +43,40 @@ def main() -> None:
         "nodes": None,
         "highlight": None,
         "font_size": 14,
-        "verbose": args.verbose
+        "verbose": args.verbose,
     }
 
-    # Load from config file if provided
     if args.config:
         if not os.path.exists(args.config):
             print(f"Config file not found: {args.config}")
             sys.exit(1)
         try:
-            with open(args.config, 'r') as f:
+            with open(args.config, "r", encoding="utf-8") as f:
                 config_data = yaml.safe_load(f)
                 if config_data:
-                    # Map the YAML fields to our options dictionary
                     options.update(config_data)
         except Exception as e:
             print(f"Error reading config file: {e}")
             sys.exit(1)
 
-    # CLI arguments override everything else
-    if args.input: options["input"] = args.input
-    if args.output: options["output"] = args.output
-    if args.lang: options["lang"] = args.lang
-    if args.type: options["type"] = args.type.lower()
-    if args.wrap_at is not None: options["wrap_at"] = args.wrap_at
-    if args.nodes: options["nodes"] = args.nodes
-    if args.font_size: options["font_size"] = args.font_size
+    if args.input:
+        options["input"] = args.input
+    if args.output:
+        options["output"] = args.output
+    if args.lang:
+        options["lang"] = args.lang
+    if args.type:
+        options["type"] = args.type.lower()
+    if args.wrap_at is not None:
+        options["wrap_at"] = args.wrap_at
+    if args.nodes:
+        options["nodes"] = args.nodes
+    if args.font_size:
+        options["font_size"] = args.font_size
 
-    # Validation
     if not options["input"]:
         parser.error("the following arguments are required: input (or provide it in --config)")
 
-    # Configure logger
     logger.remove()
     verbosity = options.get("verbose", 0)
     if verbosity == 0:
@@ -85,47 +91,48 @@ def main() -> None:
         logger.error(f"Input file not found: {input_path}")
         sys.exit(1)
 
-    output_pdf = options["output"]
+    output_pdf = str(options["output"])
     if output_pdf.endswith(".pdf"):
         output_pdf = output_pdf[:-4]
 
     try:
-        processor = get_processor(Languages[options["lang"].upper()])
-        tree = processor.generate_tree_from_file(input_path)
+        code = Path(input_path).read_text(encoding="utf-8")
+        lang = str(options["lang"]).lower()
 
-        # Auto-load any subpatterns in the same directory
+        catalog = SubPatternCatalog()
         input_dir = os.path.dirname(os.path.abspath(input_path))
-        for file in os.listdir(input_dir):
+        for file in sorted(os.listdir(input_dir)):
             if file.endswith(".myt"):
                 try:
-                    parse_subpattern_from_file(os.path.join(input_dir, file), Languages[options["lang"].upper()])
+                    catalog.load_file(os.path.join(input_dir, file))
                     logger.info(f"Auto-loaded subpattern file: {file}")
                 except Exception as e:
                     logger.warning(f"Failed to auto-load subpattern {file}: {e}")
 
-        viz_type = options.get("type", "tpa").lower()
+        viz_type = str(options.get("type", "tpa")).lower()
 
         if viz_type == "pt":
+            tree_dict = json.loads(parse_tree_json(code, lang=lang))
             visualize_parse_tree(
-                tree, 
-                output_pdf, 
-                title=f"Parse Tree - {os.path.basename(input_path)}", 
+                tree_dict,
+                output_pdf,
+                title=f"Parse Tree - {os.path.basename(input_path)}",
                 font_size=options["font_size"],
                 node_intervals=options.get("nodes"),
                 highlights=options.get("highlight"),
-                wrap_at=options.get("wrap_at")
+                wrap_at=options.get("wrap_at"),
             )
-            logger.info(f"Generated {output_pdf}.pdf (Parse Tree with subpatterns)")
+            logger.info(f"Generated {output_pdf}.pdf (Parse Tree)")
         else:
-            pdas = processor.create_pda(tree)
+            pda_dict = json.loads(compile_pda_json(code, lang=lang, catalog=catalog._rust_catalog))
             visualize_pda(
-                pdas, 
-                output_pdf, 
+                pda_dict,
+                output_pdf,
                 title=f"PDA - {os.path.basename(input_path)}",
                 wrap_at=options.get("wrap_at"),
                 node_intervals=options.get("nodes"),
                 highlights=options.get("highlight"),
-                font_size=options["font_size"]
+                font_size=options["font_size"],
             )
             logger.info(f"Generated {output_pdf}.pdf (PDA with subpatterns)")
 

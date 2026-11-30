@@ -27,6 +27,10 @@ jobs:
       with:
         repository: JulienLie/tree-sitter-pyttern
         path: tree-sitter-pyttern
+    - uses: actions/checkout@v4
+      with:
+        repository: JulienLie/tree-sitter-jattern
+        path: tree-sitter-jattern
     - name: Set up Rust toolchain
       uses: dtolnay/rust-toolchain@stable
       with:

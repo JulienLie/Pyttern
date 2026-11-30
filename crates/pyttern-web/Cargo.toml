@@ -1,0 +1,19 @@
+[package]
+name = "pyttern-web"
+version = "0.1.0"
+edition = "2021"
+description = "Axum HTTP API & Swagger visualizer backend for Pyttern"
+
+[dependencies]
+axum = "0.7"
+pyttern-core = { path = "../pyttern-core" }
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tower-http = { version = "0.6", features = ["cors", "fs"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

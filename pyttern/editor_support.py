@@ -7,15 +7,10 @@ pattern files and subpattern definitions.
 
 from __future__ import annotations
 
-import io
 import re
 from typing import Any
-from antlr4 import InputStream, CommonTokenStream
-from loguru import logger
 
-from .antlr.python import Python3Parser
-from .antlr.python.Python3Lexer import Python3Lexer
-from .pyttern_error_listener import PytternErrorListener
+from pyttern._rust import validate_syntax
 
 # Pyttern-specific wildcard completion items
 PYTTERN_WILDCARDS: list[dict[str, str]] = [
@@ -264,31 +259,7 @@ def get_editor_completions(
     return filtered
 
 
-def run_diagnostics(code: str, entry_rule: str = "file_input") -> list[dict[str, Any]]:
-    """
-    Runs ANTLR syntax diagnostics on the given code.
-
-    :param code: Source code.
-    :param entry_rule: ANTLR start rule ('file_input' or 'subpattern_input').
-    :return: List of diagnostic dictionaries.
-    """
-    code_normalized = code.strip() + "\n"
-    stream = InputStream(code_normalized)
-
-    logger.debug(f"Parsing code for diagnostics (rule={entry_rule})")
-    lexer = Python3Lexer(stream)
-    token_stream = CommonTokenStream(lexer)
-    parser = Python3Parser(token_stream)
-
-    error_buf = io.StringIO()
-    parser.removeErrorListeners()
-    error_listener = PytternErrorListener(error_buf)
-    parser.addErrorListener(error_listener)
-
-    if entry_rule == "subpattern_input":
-        parser.subpattern_input()
-    else:
-        parser.file_input()
-
-    logger.debug(f"Diagnostics complete, errors found: {len(error_listener.errors)}")
-    return error_listener.errors
+def run_diagnostics(code: str, lang: str = "python") -> list[dict[str, Any]]:
+    """Run Tree-sitter syntax diagnostics via Rust on the given code."""
+    err = validate_syntax(code, lang=lang)
+    return [err] if err is not None else []

@@ -4,6 +4,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::pattern::result::{Match, MatchSet};
 use crate::simulator::configuration::{Configuration, Environment};
 use crate::simulator::pda::alphabets::{stack_symbols_to_string, NavigationAlphabet};
@@ -12,6 +14,18 @@ use crate::simulator::pda::Pda;
 use crate::simulator::subpatterns;
 use crate::subpattern::catalog::SubPatternCatalog;
 use crate::tree::{NodeId, TreeArena};
+
+/// Snapshot captured at each simulation step when tracing is enabled (replaces `JsonListener`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TraceStep {
+    pub state: (String, usize),
+    pub matches: Vec<(String, usize)>,
+    #[serde(rename = "match")]
+    pub matched: bool,
+    pub variables: Vec<String>,
+    pub stack: String,
+    pub code_pos: Vec<usize>,
+}
 
 /// Pushdown Automaton execution engine for structural CST matching.
 pub struct Matcher<'a> {
@@ -22,6 +36,8 @@ pub struct Matcher<'a> {
     pub configurations: Vec<Configuration>,
     pub match_set: MatchSet,
     pub n_step: usize,
+    pub trace_enabled: bool,
+    pub trace: Vec<TraceStep>,
 }
 
 impl<'a> Matcher<'a> {
@@ -39,6 +55,8 @@ impl<'a> Matcher<'a> {
             configurations: Vec::new(),
             match_set: MatchSet::new(),
             n_step: 0,
+            trace_enabled: false,
+            trace: Vec::new(),
         }
     }
 
@@ -60,6 +78,32 @@ impl<'a> Matcher<'a> {
             }
         }
         matcher.match_set
+    }
+
+    /// Run PDA simulation with step-by-step tracing enabled for `/api/match` & `/api/step`.
+    pub fn match_pda_with_trace(
+        pda: &Pda,
+        tree: &TreeArena,
+        parse_tree_root: NodeId,
+        catalog: &SubPatternCatalog,
+    ) -> (MatchSet, (String, usize), Vec<TraceStep>, usize) {
+        let mut matcher = Matcher::new(pda, tree, parse_tree_root, catalog);
+        matcher.trace_enabled = true;
+        matcher.start(None);
+        let initial_state_info = matcher
+            .configurations
+            .last()
+            .map(|c| (c.state.to_string(), c.node_id))
+            .unwrap_or_else(|| (pda.initial_state.to_string(), parse_tree_root));
+        while !matcher.configurations.is_empty() {
+            matcher.step();
+        }
+        (
+            matcher.match_set,
+            initial_state_info,
+            matcher.trace,
+            matcher.n_step,
+        )
     }
 
     pub fn start(&mut self, initial_bindings: Option<&Environment>) {
@@ -93,6 +137,37 @@ impl<'a> Matcher<'a> {
         let stack = current_config.stack;
         let variables = current_config.environment;
         let history = current_config.history;
+
+        let trace_idx = if self.trace_enabled {
+            let n = self.tree.node(current_node);
+            let code_pos = if n.end_byte > n.start_byte {
+                vec![n.start_byte, n.end_byte]
+            } else {
+                Vec::new()
+            };
+            let matches: Vec<(String, usize)> = history
+                .iter()
+                .map(|(st, nid)| (st.to_string(), *nid))
+                .collect();
+            let var_strs: Vec<String> = variables
+                .mapping
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.map(|nid| format!("{k}: {}", self.tree.node_to_json_value(nid)))
+                })
+                .collect();
+            self.trace.push(TraceStep {
+                state: (current_fsm.to_string(), current_node),
+                matches,
+                matched: false,
+                variables: var_strs,
+                stack: stack.clone(),
+                code_pos,
+            });
+            Some(self.trace.len() - 1)
+        } else {
+            None
+        };
 
         for (t_idx, transition) in self.pda.get_transitions(current_fsm).iter().enumerate() {
             let alpha = stack_symbols_to_string(&transition.alpha);
@@ -133,10 +208,17 @@ impl<'a> Matcher<'a> {
 
             new_stack.push_str(&beta);
             let mut new_history = history.clone();
-            new_history.push((t_idx, current_node));
+            if self.trace_enabled {
+                new_history.push((current_fsm, current_node));
+            } else {
+                new_history.push((t_idx, current_node));
+            }
 
             for (vars, skip) in new_vars {
                 if transition.q_prime == self.pda.final_state {
+                    if let Some(ti) = trace_idx {
+                        self.trace[ti].matched = true;
+                    }
                     self.match_set.record(Match::new(
                         self.n_step,
                         vars.clone(),

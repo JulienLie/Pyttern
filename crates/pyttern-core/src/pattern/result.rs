@@ -75,12 +75,14 @@ pub struct ResolvedMatch {
     pub bindings: BTreeMap<String, Option<NodeSpan>>,
 }
 
-/// High-level match result returned by [`crate::pattern::compiled::CompiledPattern`].
+/// High-level match result returned by [`crate::pattern::compiled::CompiledPattern`] and [`crate::pattern::composite::CompositePattern`].
 #[derive(Clone, Debug)]
 pub struct MatchResult {
     pub matched: bool,
     pub name: String,
     pub matches: Vec<ResolvedMatch>,
+    pub children: Vec<MatchResult>,
+    pub is_composite: bool,
 }
 
 impl MatchResult {
@@ -105,10 +107,37 @@ impl MatchResult {
             matched: match_set.count() > 0,
             name,
             matches,
+            children: Vec::new(),
+            is_composite: false,
         }
     }
 
+    pub fn composite(name: String, matched: bool, children: Vec<MatchResult>) -> Self {
+        Self {
+            matched,
+            name,
+            matches: Vec::new(),
+            children,
+            is_composite: true,
+        }
+    }
+
+    pub fn leaf_results(&self) -> Vec<&MatchResult> {
+        if self.children.is_empty() && !self.is_composite {
+            return vec![self];
+        }
+        let mut out = Vec::new();
+        for child in &self.children {
+            out.extend(child.leaf_results());
+        }
+        out
+    }
+
     pub fn count(&self) -> usize {
-        self.matches.len()
+        if !self.is_composite {
+            self.matches.len()
+        } else {
+            self.children.iter().map(|c| c.count()).sum()
+        }
     }
 }

@@ -225,8 +225,196 @@ impl GenericToPda {
         dummy_state
     }
 
+    /// Parse numeric wildcard bounds bounded by `open` and `close` (`{m,n}` for Python, `(m,n)` for Java).
+    pub fn parse_number_bounds(raw: &str, open: char, close: char) -> (usize, DepthBound) {
+        let trimmed = raw.trim();
+        let inner = trimmed
+            .find(open)
+            .and_then(|s| trimmed.rfind(close).map(|e| &trimmed[s + 1..e]))
+            .unwrap_or("");
+        if let Some((left, right)) = inner.split_once(',') {
+            let min = left.trim().parse::<usize>().unwrap_or(0);
+            let right_trim = right.trim();
+            let max = if right_trim.is_empty() {
+                DepthBound::Unbounded
+            } else {
+                DepthBound::Exact(right_trim.parse::<usize>().unwrap_or(min))
+            };
+            (min, max)
+        } else {
+            let exact = inner.trim().parse::<usize>().unwrap_or(1);
+            (exact, DepthBound::Exact(exact))
+        }
+    }
+
+    /// Return true if `node_id` is `multiple_wildcard` or a zero-min `number_wildcard`.
+    pub fn is_trailing_skippable_wildcard(
+        arena: &TreeArena,
+        node_id: NodeId,
+        open: char,
+        close: char,
+    ) -> bool {
+        let kind = arena.node(node_id).kind.as_str();
+        if kind == "multiple_wildcard" {
+            return true;
+        }
+        if kind == "number_wildcard" {
+            let (low, _) = Self::parse_number_bounds(arena.text(node_id), open, close);
+            return low == 0;
+        }
+        false
+    }
+
+    /// Emit `RIGHT_SIBLING` self-loop if `node_id` is a skippable statement unless restricted.
+    pub fn emit_skippable_stmt_loop_if_needed(&mut self, arena: &TreeArena, node_id: NodeId) {
+        if arena.is_stmt(node_id) {
+            if !self.restrict_stmt {
+                let q = self.current_state;
+                self.pda.add_transition(Transition::new(
+                    q,
+                    Vec::new(),
+                    TransitionCondition::Node(NodeTransition::any()),
+                    vec![NavigationAlphabet::RightSibling],
+                    q,
+                    Vec::new(),
+                ));
+            } else {
+                self.restrict_stmt = false;
+            }
+        }
+    }
+
+    /// Handle container nodes whose sole child is `*` or zero-min numeric wildcard (`0..=high`).
+    pub fn visit_zero_or_more_container(
+        &mut self,
+        arena: &TreeArena,
+        node_id: NodeId,
+        open: char,
+        close: char,
+    ) -> Option<Result<usize, String>> {
+        let kids = &arena.node(node_id).children;
+        if kids.len() != 1 {
+            return None;
+        }
+        let sole = kids[0];
+        let skind = arena.node(sole).kind.as_str();
+        let node = arena.node(node_id);
+
+        if skind == "multiple_wildcard" {
+            if arena.is_stmt(node_id) {
+                self.emit_skippable_stmt_loop_if_needed(arena, node_id);
+            }
+            return Some(Ok(self.add_up_transition(Some(TransitionCondition::Node(
+                NodeTransition::new(&node.kind, 0, DepthBound::Unbounded),
+            )))));
+        }
+
+        if skind == "number_wildcard" {
+            let (low, high) = Self::parse_number_bounds(arena.text(sole), open, close);
+            if low == 0 {
+                if arena.is_stmt(node_id) {
+                    self.emit_skippable_stmt_loop_if_needed(arena, node_id);
+                }
+                let entry_state = self.current_state;
+                let saved_depth = self.depth;
+                let saved_move_to_b = self.move_to_b.clone();
+                let saved_last = self.is_last_branch;
+
+                // Path A: 0 children
+                let zero_match = self.pda.new_state();
+                self.pda.add_transition(Transition::new(
+                    entry_state,
+                    Vec::new(),
+                    TransitionCondition::Node(NodeTransition::exact(&node.kind, 0)),
+                    Vec::new(),
+                    zero_match,
+                    Vec::new(),
+                ));
+                self.current_state = zero_match;
+                let zero_end = self.add_up_transition(None);
+
+                if high == DepthBound::Exact(0) {
+                    return Some(Ok(zero_end));
+                }
+
+                // Path B: >= 1 children
+                self.current_state = entry_state;
+                self.depth = saved_depth;
+                self.move_to_b = saved_move_to_b;
+                self.is_last_branch = saved_last;
+
+                let child_enter = self.pda.new_state();
+                self.pda.add_transition(Transition::new(
+                    entry_state,
+                    Vec::new(),
+                    TransitionCondition::Node(NodeTransition::new(&node.kind, 1, high)),
+                    vec![NavigationAlphabet::LeftChild],
+                    child_enter,
+                    vec![StackAlphabet::Indent],
+                ));
+                self.current_state = child_enter;
+                self.depth = saved_depth + 1;
+                if let Err(err) = self.visit_number_wildcard(1, high, true) {
+                    return Some(Err(err));
+                }
+                let non_zero_end = self.current_state;
+
+                if saved_last {
+                    let unified = self.pda.new_state();
+                    self.pda.add_transition(Transition::new(
+                        zero_end,
+                        Vec::new(),
+                        TransitionCondition::Node(NodeTransition::any()),
+                        Vec::new(),
+                        unified,
+                        Vec::new(),
+                    ));
+                    self.pda.add_transition(Transition::new(
+                        non_zero_end,
+                        Vec::new(),
+                        TransitionCondition::Node(NodeTransition::any()),
+                        Vec::new(),
+                        unified,
+                        Vec::new(),
+                    ));
+                    self.current_state = unified;
+                    return Some(Ok(unified));
+                } else {
+                    self.pda.add_transition(Transition::new(
+                        zero_end,
+                        Vec::new(),
+                        TransitionCondition::Node(NodeTransition::any()),
+                        Vec::new(),
+                        non_zero_end,
+                        Vec::new(),
+                    ));
+                    self.current_state = non_zero_end;
+                    return Some(Ok(non_zero_end));
+                }
+            }
+        }
+        None
+    }
+
     /// Visit a leaf/terminal node and emit a `NodeTransition` matching its text or kind.
     pub fn visit_terminal(&mut self, arena: &TreeArena, node_id: NodeId) -> usize {
+        const EMPTY_PRUNED_CONTAINERS: &[&str] = &[
+            "block",
+            "constructor_body",
+            "class_body",
+            "interface_body",
+            "record_body",
+            "enum_body",
+            "switch_block",
+            "formal_parameters",
+            "argument_list",
+            "array_initializer",
+            "element_value_array_initializer",
+            "type_arguments",
+            "type_parameters",
+            "parameters",
+        ];
+
         let node = arena.node(node_id);
         let cond = if node.is_block_end {
             TransitionCondition::Node(NodeTransition::exact("BlockEnd", 0))
@@ -234,8 +422,10 @@ impl GenericToPda {
             TransitionCondition::Node(NodeTransition::exact("<EOF>", 1))
         } else if !node.is_named {
             TransitionCondition::Node(NodeTransition::exact(node.text.trim(), 1))
+        } else if EMPTY_PRUNED_CONTAINERS.contains(&node.kind.as_str()) {
+            TransitionCondition::Node(NodeTransition::exact(&node.kind, 0))
         } else if node.children.is_empty() {
-            // Named leaf (e.g. `identifier`, `integer`, `pass_statement`, `true`):
+            // Named leaf (e.g. `identifier`, `integer`, `pass_statement`, `true`, `dimensions`):
             // match both CST kind and literal token text.
             TransitionCondition::Node(NodeTransition::with_text(&node.kind, node.text.trim(), 0))
         } else {

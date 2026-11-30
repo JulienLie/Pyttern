@@ -79,6 +79,19 @@ impl SubPatternCatalog {
         self.subpatterns.keys().cloned().collect()
     }
 
+    pub fn definitions(&self) -> impl Iterator<Item = &SubPatternDef> {
+        self.subpatterns.values()
+    }
+
+    pub fn remove(&mut self, name: &str) -> bool {
+        let removed = self.subpatterns.remove(name).is_some();
+        if removed {
+            self.compiled_cache
+                .retain(|(sp_name, _, _), _| sp_name != name);
+        }
+        removed
+    }
+
     pub fn clear(&mut self) {
         self.subpatterns.clear();
         self.compiled_cache.clear();

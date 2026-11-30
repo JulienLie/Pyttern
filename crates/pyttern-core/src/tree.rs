@@ -7,6 +7,8 @@
 use std::collections::HashSet;
 use tree_sitter::{Node, Parser};
 
+use crate::language_processors::languages::Languages;
+
 /// Unique node identifier within a [`TreeArena`].
 pub type NodeId = usize;
 
@@ -50,6 +52,7 @@ pub struct NodeData {
 #[derive(Clone, Debug)]
 pub struct TreeArena {
     pub source: String,
+    pub language: Languages,
     pub nodes: Vec<NodeData>,
     pub root: NodeId,
 }
@@ -57,10 +60,27 @@ pub struct TreeArena {
 impl TreeArena {
     /// Parse Python source code or a Pyttern pattern string using `tree-sitter-pyttern`.
     pub fn parse(source: &str) -> Result<Self, String> {
+        Self::parse_for_language(source, Languages::Python)
+    }
+
+    /// Parse source or pattern code for the given language (`Python` or `Java`).
+    pub fn parse_for_language(source: &str, language: Languages) -> Result<Self, String> {
         let mut parser = Parser::new();
+        let (ts_lang, lang_label, keep_block_semicolon) = match language {
+            Languages::Python => (
+                tree_sitter_pyttern::LANGUAGE.into(),
+                "tree-sitter-pyttern",
+                false,
+            ),
+            Languages::Java => (
+                tree_sitter_jattern::LANGUAGE.into(),
+                "tree-sitter-jattern",
+                true,
+            ),
+        };
         parser
-            .set_language(&tree_sitter_pyttern::LANGUAGE.into())
-            .map_err(|e| format!("Failed to load tree-sitter-pyttern language: {e}"))?;
+            .set_language(&ts_lang)
+            .map_err(|e| format!("Failed to load {lang_label} language: {e}"))?;
 
         let tree = parser
             .parse(source, None)
@@ -69,15 +89,23 @@ impl TreeArena {
         let root_node = tree.root_node();
         if root_node.has_error() {
             return Err(format!(
-                "Syntax error while parsing with tree-sitter-pyttern: {}",
+                "Syntax error while parsing with {lang_label}: {}",
                 root_node.to_sexp()
             ));
         }
 
         let mut nodes = Vec::new();
-        let root = Self::flatten_ts(root_node, source, None, None, &mut nodes);
+        let root = Self::flatten_ts(
+            root_node,
+            source,
+            None,
+            None,
+            &mut nodes,
+            keep_block_semicolon,
+        );
         let mut arena = Self {
             source: source.to_string(),
+            language,
             nodes,
             root,
         };
@@ -91,16 +119,18 @@ impl TreeArena {
         parent: Option<NodeId>,
         field_name: Option<String>,
         nodes: &mut Vec<NodeData>,
+        keep_block_semicolon: bool,
     ) -> NodeId {
         let idx = nodes.len();
         let start = ts_node.start_position();
         let end = ts_node.end_position();
         let raw_text = &source[ts_node.start_byte()..ts_node.end_byte()];
         let is_named = ts_node.is_named();
+        let parent_kind = ts_node.kind();
 
         nodes.push(NodeData {
             id: idx,
-            kind: ts_node.kind().to_string(),
+            kind: parent_kind.to_string(),
             is_named,
             is_terminal: ts_node.child_count() == 0,
             text: raw_text.to_string(),
@@ -126,14 +156,26 @@ impl TreeArena {
                 let kind = child.kind();
 
                 // Skip comments and formatting/delimiter tokens during initial CST flattening.
-                let skip = kind == "comment"
+                // For Java, keep a direct `;` child of `block` so empty statements (`;`) stay distinguishable.
+                let skip = matches!(kind, "comment" | "line_comment" | "block_comment")
                     || (!child.is_named() && {
                         let trimmed = source[child.start_byte()..child.end_byte()].trim();
-                        trimmed.is_empty() || DELIMITERS.contains(&trimmed)
+                        trimmed.is_empty()
+                            || (DELIMITERS.contains(&trimmed)
+                                && !(keep_block_semicolon
+                                    && trimmed == ";"
+                                    && parent_kind == "block"))
                     });
 
                 if !skip {
-                    let child_idx = Self::flatten_ts(child, source, Some(idx), child_field, nodes);
+                    let child_idx = Self::flatten_ts(
+                        child,
+                        source,
+                        Some(idx),
+                        child_field,
+                        nodes,
+                        keep_block_semicolon,
+                    );
                     children.push(child_idx);
                 }
 
@@ -213,6 +255,7 @@ impl TreeArena {
     pub fn extract_subtree_arena(&self, subtree_id: NodeId) -> TreeArena {
         let mut new_arena = TreeArena {
             source: self.source.clone(),
+            language: self.language,
             nodes: Vec::new(),
             root: 0,
         };
@@ -268,16 +311,33 @@ impl TreeArena {
         }
     }
 
-    /// Return true when `id` is a statement inside a `module` or `block` (excluding `BlockEnd` / `<EOF>`).
+    /// Return true when `id` is a skippable statement/declaration inside its enclosing scope.
     pub fn is_stmt(&self, id: NodeId) -> bool {
         let n = &self.nodes[id];
         if n.is_block_end || n.kind == "<EOF>" {
             return false;
         }
-        matches!(
-            n.parent.map(|p| self.nodes[p].kind.as_str()),
-            Some("module" | "block")
-        )
+        let parent_kind = n.parent.map(|p| self.nodes[p].kind.as_str());
+        match self.language {
+            Languages::Python => matches!(parent_kind, Some("module" | "block")),
+            Languages::Java => {
+                if n.kind == "switch_label" || n.kind == "package_declaration" {
+                    return false;
+                }
+                matches!(
+                    parent_kind,
+                    Some(
+                        "program"
+                            | "block"
+                            | "constructor_body"
+                            | "class_body"
+                            | "interface_body"
+                            | "enum_body"
+                            | "switch_block_statement_group"
+                    )
+                )
+            }
+        }
     }
 
     /// Return true when `kind` represents a compound statement or clause in Python.
@@ -385,6 +445,55 @@ impl TreeArena {
         let children = self.nodes[root_id].children.clone();
         for cid in children {
             self.isolate_internal_wildcards(cid, formal_params, body_var, call_id);
+        }
+    }
+
+    /// Serialize the full tree (or a subtree) into the OpenAPI `ParseTree` JSON format.
+    pub fn to_json_value(&self) -> serde_json::Value {
+        self.node_to_json_value(self.root)
+    }
+
+    /// Serialize `node_id` and its descendants into the OpenAPI `ParseTree` JSON format.
+    pub fn node_to_json_value(&self, node_id: NodeId) -> serde_json::Value {
+        let node = &self.nodes[node_id];
+        if node.children.is_empty() {
+            let mut obj = serde_json::Map::new();
+            obj.insert("name".into(), serde_json::json!(node.kind));
+            obj.insert("symbol".into(), serde_json::json!(node.text));
+            obj.insert("children".into(), serde_json::json!([]));
+            obj.insert("id".into(), serde_json::json!(node.id));
+            if node.start_line > 0 {
+                obj.insert(
+                    "start".into(),
+                    serde_json::json!([node.start_line, node.start_col]),
+                );
+                obj.insert(
+                    "end".into(),
+                    serde_json::json!([node.end_line, node.end_col]),
+                );
+            }
+            serde_json::Value::Object(obj)
+        } else {
+            let children: Vec<serde_json::Value> = node
+                .children
+                .iter()
+                .map(|&cid| self.node_to_json_value(cid))
+                .collect();
+            let mut obj = serde_json::Map::new();
+            obj.insert("name".into(), serde_json::json!(node.kind));
+            obj.insert("children".into(), serde_json::Value::Array(children));
+            obj.insert("id".into(), serde_json::json!(node.id));
+            if node.start_line > 0 {
+                obj.insert(
+                    "start".into(),
+                    serde_json::json!([node.start_line, node.start_col]),
+                );
+                obj.insert(
+                    "end".into(),
+                    serde_json::json!([node.end_line, node.end_col]),
+                );
+            }
+            serde_json::Value::Object(obj)
         }
     }
 }

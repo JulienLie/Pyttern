@@ -4,8 +4,6 @@ import pytest
 from dataclasses import FrozenInstanceError
 
 from pyttern.language_processors.languages import Languages
-from pyttern.language_processors.python_processor import PythonProcessor
-from pyttern.simulator.pda import PDA
 from pyttern.subpattern import SubPatternCatalog
 
 # Public exports under test
@@ -16,7 +14,6 @@ class TestPatternCompilerInitialization:
     def test_init_with_language_enum(self):
         compiler = PatternCompiler(Languages.PYTHON)
         assert compiler.language == Languages.PYTHON
-        assert isinstance(compiler.processor, PythonProcessor)
         assert isinstance(compiler.catalog, SubPatternCatalog)
 
     def test_init_with_language_string_case_insensitive(self):
@@ -106,12 +103,11 @@ class TestPatternCompilerCompilation:
 
 
 class TestLeafPatternExecution:
-    def test_matches_with_cst_node(self):
+    def test_matches_with_raw_code_string(self):
         compiler = PatternCompiler(Languages.PYTHON)
         pattern = compiler.compile("x = ?val")
 
-        cst = compiler.processor.generate_tree_from_code("x = 42\n")
-        result = pattern.matches(cst)
+        result = pattern.matches("x = 42\n")
 
         assert isinstance(result, MatchResult)
         assert bool(result) is True
@@ -119,15 +115,6 @@ class TestLeafPatternExecution:
         assert result.name == "unnamed"
         assert result.matches is not None
         assert result.matches.count() > 0
-
-    def test_matches_with_raw_code_string(self):
-        compiler = PatternCompiler(Languages.PYTHON)
-        pattern = compiler.compile("x = ?val")
-
-        result = pattern.matches("x = 42\n")
-
-        assert bool(result) is True
-        assert result.matched is True
 
     def test_matches_with_code_string_no_match(self):
         compiler = PatternCompiler(Languages.PYTHON)

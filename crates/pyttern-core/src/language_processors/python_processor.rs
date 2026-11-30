@@ -14,7 +14,9 @@ use crate::subpattern::subpattern::{
 };
 use crate::tree::TreeArena;
 
+use super::languages::Languages;
 use super::type_annotation_pruner::TypeAnnotationPruner;
+use super::LanguageProcessor;
 
 /// Processor for Python source files and Pyttern patterns.
 #[derive(Clone, Debug)]
@@ -89,5 +91,36 @@ impl PythonProcessor {
             }
         }
         Ok(compiled)
+    }
+}
+
+impl LanguageProcessor for PythonProcessor {
+    fn language(&self) -> Languages {
+        Languages::Python
+    }
+
+    fn generate_tree_from_code(&self, code: &str) -> Result<TreeArena, String> {
+        PythonProcessor::generate_tree_from_code(self, code)
+    }
+
+    fn prune_tree(&self, arena: &mut TreeArena) {
+        PythonProcessor::prune_tree(self, arena);
+    }
+
+    fn create_pda(
+        &self,
+        pattern_tree: &TreeArena,
+        catalog: &mut SubPatternCatalog,
+    ) -> Result<BTreeMap<String, Pda>, String> {
+        PythonProcessor::create_pda(self, pattern_tree, catalog)
+    }
+
+    fn compile_subpattern(
+        &self,
+        subpattern: &SubPatternDef,
+        context: &SubPatternCallContext,
+        catalog: &mut SubPatternCatalog,
+    ) -> Result<BTreeMap<String, Pda>, String> {
+        PythonProcessor::compile_subpattern(self, subpattern, context, catalog)
     }
 }

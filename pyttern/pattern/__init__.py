@@ -1,7 +1,9 @@
-from pyttern.pattern.compiler import PatternCompiler
-from pyttern.pattern.compiled import CompiledPattern, LeafPattern
-from pyttern.pattern.composite import CompositePattern, AndPattern, OrPattern, NotPattern
-from pyttern.pattern.result import MatchResult
+"""Pattern compilation and matching API package backed by Rust."""
+
+from .compiled import CompiledPattern, LeafPattern
+from .compiler import PatternCompiler
+from .composite import AndPattern, CompositePattern, NotPattern, OrPattern
+from .result import Match, MatchResult, MatchSet
 
 __all__ = [
     "PatternCompiler",
@@ -12,4 +14,6 @@ __all__ = [
     "OrPattern",
     "NotPattern",
     "MatchResult",
+    "MatchSet",
+    "Match",
 ]

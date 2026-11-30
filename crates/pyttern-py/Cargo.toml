@@ -10,3 +10,4 @@ crate-type = ["cdylib"]
 [dependencies]
 pyo3 = { version = "0.24", features = ["extension-module"] }
 pyttern-core = { path = "../pyttern-core" }
+serde_json = "1.0"

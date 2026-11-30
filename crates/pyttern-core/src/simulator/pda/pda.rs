@@ -1,9 +1,10 @@
 //! Pushdown Automaton (PDA) graph model and JSON serialization.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::transition::Transition;
+use super::alphabets::{stack_symbols_to_string, NavigationAlphabet};
+use super::transition::{DepthBound, Transition, TransitionCondition};
 
 /// Pushdown Automaton `(Q, T, Γ, δ, q0, qf)` where `Q = 0..num_states`.
 ///
@@ -66,5 +67,81 @@ impl Pda {
     /// Serialize this PDA to pretty-printed JSON.
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(self)
+    }
+
+    /// Serialize this PDA to the OpenAPI / web visualizer JSON structure (`PDAEncoder` compatible).
+    pub fn to_swagger_json_value(&self) -> serde_json::Value {
+        let states: Vec<usize> = (0..self.num_states).collect();
+        let named_wildcards: Vec<&String> = self.named_wildcards.iter().collect();
+
+        let mut transitions_map = serde_json::Map::new();
+        for (q, list) in self.transitions.iter().enumerate() {
+            let serialized: Vec<serde_json::Value> = list
+                .iter()
+                .map(|tr| {
+                    let cond = match &tr.condition {
+                        TransitionCondition::Node(nt) => {
+                            let up_val = match nt.up {
+                                DepthBound::Exact(u) => serde_json::json!(u),
+                                DepthBound::Unbounded => serde_json::json!("∞"),
+                            };
+                            serde_json::json!({
+                                "type": "NodeTransition",
+                                "name": nt.name,
+                                "down": nt.down,
+                                "up": up_val,
+                                "expected_text": nt.expected_text,
+                            })
+                        }
+                        TransitionCondition::Named(nt) => serde_json::json!({
+                            "type": "NamedTransition",
+                            "name": nt.name,
+                        }),
+                        TransitionCondition::Call(ct) => serde_json::json!({
+                            "type": "CallTransition",
+                            "subpattern_name": ct.subpattern_name,
+                            "args": ct.args,
+                            "context_type": ct.context_type,
+                            "call_id": ct.call_id,
+                        }),
+                    };
+                    let moves: Vec<&'static str> = tr
+                        .movements
+                        .iter()
+                        .map(|m| match m {
+                            NavigationAlphabet::Parent => "PARENT",
+                            NavigationAlphabet::RightSibling => "RIGHT_SIBLING",
+                            NavigationAlphabet::LeftChild => "LEFT_CHILD",
+                        })
+                        .collect();
+                    serde_json::json!({
+                        "q": tr.q,
+                        "alpha": stack_symbols_to_string(&tr.alpha),
+                        "A": cond,
+                        "t": moves,
+                        "q_prime": tr.q_prime,
+                        "beta": stack_symbols_to_string(&tr.beta),
+                    })
+                })
+                .collect();
+            transitions_map.insert(q.to_string(), serde_json::Value::Array(serialized));
+        }
+
+        serde_json::json!({
+            "states": states,
+            "named_wildcards": named_wildcards,
+            "transitions": serde_json::Value::Object(transitions_map),
+            "initial_state": self.initial_state,
+            "final_states": self.final_state,
+        })
+    }
+
+    /// Serialize a named map of PDAs (`{ "__main__": ..., ... }`) for the web API / visualizers.
+    pub fn map_to_swagger_json_value(pdas: &BTreeMap<String, Pda>) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        for (name, pda) in pdas {
+            obj.insert(name.clone(), pda.to_swagger_json_value());
+        }
+        serde_json::Value::Object(obj)
     }
 }

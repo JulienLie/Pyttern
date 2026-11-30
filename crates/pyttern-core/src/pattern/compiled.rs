@@ -6,19 +6,20 @@ use std::collections::BTreeMap;
 
 use rayon::prelude::*;
 
-use crate::language_processors::PythonProcessor;
+use crate::language_processors::Processor;
 use crate::pattern::result::MatchResult;
 use crate::simulator::matcher::Matcher;
 use crate::simulator::pda::Pda;
 use crate::subpattern::catalog::SubPatternCatalog;
+use crate::tree::TreeArena;
 
-/// Compiled Python pattern backed by a Pushdown Automaton dictionary (`"__main__"` + subpatterns).
+/// Compiled pattern backed by a Pushdown Automaton dictionary (`"__main__"` + subpatterns).
 #[derive(Clone, Debug)]
 pub struct CompiledPattern {
     pub name: String,
     pub pdas: BTreeMap<String, Pda>,
     pub catalog: SubPatternCatalog,
-    pub processor: PythonProcessor,
+    pub processor: Processor,
 }
 
 impl CompiledPattern {
@@ -28,22 +29,23 @@ impl CompiledPattern {
             .expect("CompiledPattern always contains '__main__' PDA")
     }
 
-    /// Match this compiled pattern against a Python source code string.
-    pub fn match_code(&self, code: &str, stop_at_first: bool) -> Result<MatchResult, String> {
-        let tree = self.processor.generate_tree_from_code(code)?;
+    /// Match this compiled pattern against a pre-parsed [`TreeArena`].
+    pub fn match_tree(&self, tree: &TreeArena, stop_at_first: bool) -> MatchResult {
         let match_set = Matcher::match_pda(
             self.main_pda(),
-            &tree,
+            tree,
             tree.root,
             stop_at_first,
             None,
             &self.catalog,
         );
-        Ok(MatchResult::from_match_set(
-            self.name.clone(),
-            &match_set,
-            &tree,
-        ))
+        MatchResult::from_match_set(self.name.clone(), &match_set, tree)
+    }
+
+    /// Match this compiled pattern against a source code string.
+    pub fn match_code(&self, code: &str, stop_at_first: bool) -> Result<MatchResult, String> {
+        let tree = self.processor.generate_tree_from_code(code)?;
+        Ok(self.match_tree(&tree, stop_at_first))
     }
 
     /// Match this compiled pattern across a batch of Python source strings (optionally in parallel).

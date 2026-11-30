@@ -146,21 +146,22 @@ class TestBatchWildcardMatchingOrchestration:
         c2 = tmp_path / "c2.py"
         c2.write_text("x = 2\n")
 
-        matcher = PytternMatcher(match_details=False, backend="antlr")
-        py_processor = matcher._get_processor_for_file(str(c1))
+        matcher = PytternMatcher(match_details=False)
+        real_read_text = Path.read_text
 
-        with patch.object(py_processor, "generate_tree_from_file", wraps=py_processor.generate_tree_from_file) as spy_parse:
+        with patch.object(Path, "read_text", autospec=True, side_effect=real_read_text) as spy_read:
             results = matcher.match_wildcards(
                 str(tmp_path / "p*.pyt"),
                 str(tmp_path / "c*.py"),
             )
-            # Total parsing calls across both patterns and code is M + N = 3 + 2 = 5, NOT M * N = 6!
-            assert spy_parse.call_count == 5
-            # Specifically, each code file is parsed exactly once (N = 2)
-            code_calls = [str(call.args[0]) for call in spy_parse.call_args_list if str(call.args[0]) in (str(c1), str(c2))]
+            # Total file reads across both patterns and code is M + N = 3 + 2 = 5, NOT M * N = 6!
+            assert spy_read.call_count == 5
+            code_calls = [str(call.args[0]) for call in spy_read.call_args_list if str(call.args[0]) in (str(c1), str(c2))]
             assert len(code_calls) == 2
             assert str(c1) in code_calls
             assert str(c2) in code_calls
+        assert results[str(c1)][str(p1)] is True
+        assert results[str(c2)][str(p2)] is True
 
     def test_batch_wildcards_with_match_details_true(self, tmp_path):
         p1 = tmp_path / "p1.pyt"
