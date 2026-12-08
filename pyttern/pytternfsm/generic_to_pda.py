@@ -1,644 +1,588 @@
-"""Generic AST-to-Pushdown Automaton (PDA) compiler base class."""
+"""Generic TreeArena-to-Pushdown Automaton (PDA) compiler base.
 
-import abc
-import math
-from typing import Any, TypeVar
+Mirrors `crates/pyttern-core/src/pytternfsm/generic_to_pda.rs` using the formal PDA model
+`(Q, T, Γ, δ, q0, qf)`:
+- `NavigationAlphabet`: `PARENT` (P), `RIGHT_SIBLING` (RS), `LEFT_CHILD` (LC)
+- `StackAlphabet`: `EPSILON` (""), `BODY` ("B"), `INDENT` ("I")
+"""
 
-from antlr4.tree.Tree import TerminalNode
-from loguru import logger
+from __future__ import annotations
+
+from dataclasses import dataclass
 
 from ..simulator.pda.PDA import PDA
-from ..simulator.pda.PDA_alphabets import NavigationAlphabet
-from ..simulator.pda.transition import NamedTransition, NodeTransition, Transition, TransitionCondition
+from ..simulator.pda.PDA_alphabets import NavigationAlphabet, StackAlphabet
+from ..simulator.pda.transition import (
+    NamedTransition,
+    NodeTransition,
+    Transition,
+    TransitionCondition,
+)
+from ..treesitter.tree_arena import NodeId, TreeArena
 
-T = TypeVar('T')
+_INF: float = float("inf")
+
+_EMPTY_PRUNED_CONTAINERS: frozenset[str] = frozenset(
+    {
+        "block",
+        "constructor_body",
+        "class_body",
+        "interface_body",
+        "record_body",
+        "enum_body",
+        "switch_block",
+        "formal_parameters",
+        "argument_list",
+        "array_initializer",
+        "element_value_array_initializer",
+        "type_arguments",
+        "type_parameters",
+        "parameters",
+    }
+)
 
 
-def _is_trace_enabled() -> bool:
-    return any(h._levelno <= 5 for h in logger._core.handlers.values()) if logger._core.handlers else False
+@dataclass(frozen=True, slots=True)
+class GrammarSpec:
+    """Language-specific Tree-sitter CST grammar configuration consumed by `Generic_to_PDA`."""
+
+    bound_open: str
+    bound_close: str
+    unbounded_containers: frozenset[str]
+    unbounded_container_min: int
+    unbounded_child_wildcards: frozenset[str]
+    list_containers: frozenset[str]
 
 
-def _is_debug_enabled() -> bool:
-    return any(h._levelno <= 10 for h in logger._core.handlers.values()) if logger._core.handlers else False
+@dataclass(frozen=True, slots=True)
+class CompoundWildcardSpec:
+    """Configuration for building `?:` / `#` / `?:{m,n}` / `#(m,n)` compound-statement PDAs."""
+
+    block_kinds: tuple[str, ...]
+    compound_stmt_kinds: tuple[str, ...] | None
+    clause_kinds: tuple[str, ...]
+    allow_bare_block: bool
+    block_depth_increment: int
+    require_non_empty_block: bool
 
 
-class Generic_to_PDA(metaclass=abc.ABCMeta):
-    """Abstract compiler translating an ANTLR parse tree pattern into a PDA graph.
+@dataclass(slots=True)
+class BranchFrame:
+    """Saved depth/branch state for visiting sibling sequences under a parent or block node."""
 
-    Attributes:
-        pda: Pushdown Automaton being built.
-        current_state: Currently active state index during traversal.
-        depth: Current indentation / tree depth level.
-        move_to_B: Stack tracking depths for compound body transitions.
-        dict_pda: Mapping of compilation units (e.g. '__main__', subpatterns) to PDAs.
-        grammar: ANTLR parser grammar class.
-        skippable_nodes: Node class names that can be skipped via right-sibling transitions.
-        remove_double_wildcard: Tuple of node contexts where trailing wildcards are pruned.
-        tree_pruner: Tree pruner visitor instance.
-    """
+    saved_is_last: bool
+    saved_move_to_b: list[int]
+    saved_depth: int
 
-    def __init__(
-        self,
-        grammar: Any,
-        skippable_nodes: list[str],
-        remove_double_wildcard: list[Any] | tuple[Any, ...],
-        tree_pruner: Any,
-    ) -> None:
-        """Initialize the compiler with target grammar rules and configuration.
 
-        Args:
-            grammar: Parser class containing grammar rules and tokens.
-            skippable_nodes: List of AST node rule names that support self-loop skipping.
-            remove_double_wildcard: Collection of context classes for double wildcard elimination.
-            tree_pruner: Pruner visitor instance for preprocessing pattern trees.
-        """
-        self.pda = PDA()
-        self.current_state = self.pda.initial_state
-        self.depth = 0
-        self.move_to_B: list[int] = []
+class Generic_to_PDA:
+    """Generic compiler state shared by language-specific CST-to-PDA visitors."""
+
+    def __init__(self) -> None:
+        self.pda: PDA = PDA()
+        self.current_state: int = 0
+        self.depth: int = 0
+        self.move_to_b: list[int] = []
         self.dict_pda: dict[str, PDA] = {}
-        self.grammar = grammar
-        self.skippable_nodes = skippable_nodes
-        self.remove_double_wildcard = tuple(remove_double_wildcard)
-        self.tree_pruner = tree_pruner
-        self._restrict_stmt = False
-        self.__var_names: dict[str, Any] = {}
-        self.__is_last_branch = True
+        self.restrict_stmt: bool = False
+        self.is_last_branch: bool = True
+        self.call_counter: int = 0
 
-    def visit(self, tree: Any) -> dict[str, PDA]:
-        """Compile a pattern parse tree into a dictionary of PDAs.
+    def next_call_id(self) -> int:
+        self.call_counter += 1
+        return self.call_counter
 
-        Args:
-            tree: Root of the pattern parse tree.
-
-        Returns:
-            dict[str, PDA]: Dictionary containing compiled PDAs with '__main__' as entrypoint.
-        """
-        if _is_debug_enabled():
-            logger.debug(f"Visiting tree: {tree}")
-        self.dict_pda = {}
-        self.__var_names = {}
-        super().visit(tree)
+    def finalize(self) -> dict[str, PDA]:
         self.depth = 0
         self.pda.final_states = self.current_state
-        if _is_trace_enabled():
-            logger.trace(f"var_names: {self.__var_names}")
         self.dict_pda["__main__"] = self.pda
         return self.dict_pda
 
-    @abc.abstractmethod
-    def define_boundaries(self, ctx: Any) -> tuple[int, int | float]:
-        """Compute minimum down and up tree traversal boundaries for a given context.
+    def is_last_node(self) -> bool:
+        return self.is_last_branch
 
-        Args:
-            ctx: Current AST rule context.
-
-        Returns:
-            tuple[int, int | float]: A pair (down_bound, up_bound).
-        """
-        pass
-
-    def visitChildren(self, node: Any) -> int:
-        """Visit child nodes of an AST rule and generate corresponding PDA transitions.
-
-        Args:
-            node: Current parse tree rule context.
-
-        Returns:
-            int: Resulting next state index after traversing children.
-        """
-        if _is_trace_enabled():
-            logger.trace(f"Visiting {node.__class__.__name__} {hash(node)}: {node.getText()}")
-
-        if not node.children:
-            return self.visitTerminal(node)
-
-        children = list(node.children)
-
-        down, up = self.define_boundaries(node)
-
-        # Handle the double wildcard case
-        while len(children) > 1 and self.lookahead(children[-1], self.remove_double_wildcard):
-            children.pop()
-            logger.trace("Remove double wildcard")
-
-        # Add self-transition to be able to skip statements
-        if node.__class__.__name__ in self.skippable_nodes:
-            if not self._restrict_stmt:
-                self_transition = Transition(
-                    self.current_state,
-                    "",
-                    NodeTransition(''),
-                    [NavigationAlphabet.RIGHT_SIBLING],
-                    self.current_state,
-                    '',
-                )
-                self.pda.add_transition(self_transition)
-            else:
-                self._restrict_stmt = False
-
-        next_state = self.pda.new_state()
-        transition = Transition(
-            self.current_state,
-            "",
-            NodeTransition(node.__class__.__name__, down, up),
-            [NavigationAlphabet.LEFT_CHILD],
-            next_state,
-            'I',
+    def add_any_rs_loop(self, state: int) -> None:
+        self.pda.add_transition(
+            Transition(
+                state,
+                [],
+                NodeTransition.any(),
+                [NavigationAlphabet.RIGHT_SIBLING],
+                state,
+                [],
+            )
         )
-        self.pda.add_transition(transition)
-        self.current_state = next_state
 
-        # Visit every child
-        is_last_branch = self.__is_last_branch
-        self.__is_last_branch = False
-        old_move_to_B = self.move_to_B
-        self.move_to_B = []
+    def add_node_lc(
+        self, from_state: int, kind: str, down: int, up: int | float, to_state: int
+    ) -> None:
+        self.pda.add_transition(
+            Transition(
+                from_state,
+                [],
+                NodeTransition(kind, down, up),
+                [NavigationAlphabet.LEFT_CHILD],
+                to_state,
+                [StackAlphabet.INDENT],
+            )
+        )
 
-        old_depth = self.depth
+    def add_any_lc(self, from_state: int, to_state: int) -> None:
+        self.pda.add_transition(
+            Transition(
+                from_state,
+                [],
+                NodeTransition.any(),
+                [NavigationAlphabet.LEFT_CHILD],
+                to_state,
+                [StackAlphabet.INDENT],
+            )
+        )
+
+    def add_epsilon(self, from_state: int, to_state: int) -> None:
+        self.pda.add_transition(
+            Transition(from_state, [], NodeTransition.any(), [], to_state, [])
+        )
+
+    def add_body_epsilon(self, from_state: int, to_state: int) -> None:
+        self.pda.add_transition(
+            Transition(
+                from_state,
+                [StackAlphabet.BODY],
+                NodeTransition.any(),
+                [],
+                to_state,
+                [StackAlphabet.BODY],
+            )
+        )
+
+    @staticmethod
+    def parse_number_bounds(raw: str, open_ch: str, close_ch: str) -> tuple[int, int | float]:
+        trimmed = raw.strip()
+        start = trimmed.find(open_ch)
+        end = trimmed.rfind(close_ch)
+        inner = trimmed[start + 1 : end] if start != -1 and end > start else ""
+        if "," in inner:
+            left, right = inner.split(",", 1)
+            low = int(left.strip()) if left.strip().isdigit() else 0
+            right_s = right.strip()
+            if not right_s:
+                return (low, _INF)
+            high = int(right_s) if right_s.isdigit() else low
+            return (low, high)
+        exact = int(inner.strip()) if inner.strip().isdigit() else 1
+        return (exact, exact)
+
+    @classmethod
+    def define_boundaries(
+        cls, arena: TreeArena, node_id: NodeId, spec: GrammarSpec
+    ) -> tuple[int, int | float]:
+        node = arena.nodes[node_id]
+        if node.kind in spec.unbounded_containers:
+            return (spec.unbounded_container_min, _INF)
+        down = 0
+        up: int | float = 0
+        for cid in node.children:
+            ckind = arena.nodes[cid].kind
+            if ckind in spec.unbounded_child_wildcards:
+                up = _INF
+                continue
+            if ckind == "number_wildcard":
+                min_n, max_n = cls.parse_number_bounds(
+                    arena.text(cid), spec.bound_open, spec.bound_close
+                )
+                down += min_n
+                up = _INF if (up == _INF or max_n == _INF) else up + max_n
+                continue
+            down += 1
+            if up != _INF:
+                up += 1
+        return (down, up)
+
+    def visit_block_end(self, arena: TreeArena, node_id: NodeId) -> int:
+        self.add_any_rs_loop(self.current_state)
+        return self.visit_terminal(arena, node_id)
+
+    @classmethod
+    def is_trailing_skippable_wildcard(
+        cls, arena: TreeArena, node_id: NodeId, open_ch: str, close_ch: str
+    ) -> bool:
+        kind = arena.nodes[node_id].kind
+        if kind == "multiple_wildcard":
+            return True
+        if kind == "number_wildcard":
+            low, _ = cls.parse_number_bounds(arena.text(node_id), open_ch, close_ch)
+            return low == 0
+        return False
+
+    @classmethod
+    def prepare_children(
+        cls, arena: TreeArena, node_id: NodeId, spec: GrammarSpec
+    ) -> list[NodeId]:
+        children = list(arena.nodes[node_id].children)
+        while len(children) > 1 and cls.is_trailing_skippable_wildcard(
+            arena, children[-1], spec.bound_open, spec.bound_close
+        ):
+            children.pop()
+        return children
+
+    def enter_branch(self) -> BranchFrame:
+        frame = BranchFrame(
+            saved_is_last=self.is_last_branch,
+            saved_move_to_b=self.move_to_b,
+            saved_depth=self.depth,
+        )
+        self.move_to_b = []
+        self.is_last_branch = False
         self.depth = 0
-        for i, child in enumerate(children):
-            if i == len(children) - 1:
-                self.depth = old_depth + 1
-                self.move_to_B = old_move_to_B
-                self.__is_last_branch = is_last_branch
-            child.accept(self)
+        return frame
 
+    def restore_for_last_child(self, frame: BranchFrame, depth_increment: int) -> None:
+        self.depth = frame.saved_depth + depth_increment
+        self.move_to_b = list(frame.saved_move_to_b)
+        self.is_last_branch = frame.saved_is_last
+
+    def build_compound_wildcard_entry(
+        self,
+        arena: TreeArena,
+        node_id: NodeId,
+        min_depth: int,
+        max_depth: int | float,
+        spec: CompoundWildcardSpec,
+    ) -> int:
+        if max_depth != _INF and min_depth > max_depth:
+            raise ValueError(f"Invalid compound_wildcard bounds: {min_depth} > {max_depth}")
+
+        self.emit_skippable_stmt_loop_if_needed(arena, node_id)
+
+        dummy_state = self.add_body_transition(False)
+        after_block_enter = self.pda.new_state()
+
+        if min_depth == 0:
+            self.add_body_epsilon(dummy_state, after_block_enter)
+
+        finite_levels = int(max_depth) if max_depth != _INF else max(min_depth, 1)
+
+        lvl_state = dummy_state
+        for level in range(1, finite_levels + 1):
+            header_scan = self.pda.new_state()
+            if spec.allow_bare_block and level >= min_depth:
+                self.add_node_lc(lvl_state, "block", 1, _INF, after_block_enter)
+
+            if spec.compound_stmt_kinds is not None:
+                for stmt_kind in spec.compound_stmt_kinds:
+                    self.add_node_lc(lvl_state, stmt_kind, 1, _INF, header_scan)
+            else:
+                self.add_any_lc(lvl_state, header_scan)
+
+            self.add_any_rs_loop(header_scan)
+            for clause in spec.clause_kinds:
+                self.add_node_lc(header_scan, clause, 1, _INF, header_scan)
+
+            if level >= min_depth:
+                for body_kind in spec.block_kinds:
+                    self.add_node_lc(header_scan, body_kind, 1, _INF, after_block_enter)
+
+            if level < finite_levels or max_depth == _INF:
+                next_lvl = self.pda.new_state()
+                for body_kind in spec.block_kinds:
+                    self.add_node_lc(header_scan, body_kind, 1, _INF, next_lvl)
+                self.add_any_rs_loop(next_lvl)
+                lvl_state = next_lvl
+
+        if max_depth == _INF:
+            explore = self.pda.new_state()
+            self.add_epsilon(lvl_state, explore)
+            self.add_any_rs_loop(explore)
+            self.add_any_lc(explore, lvl_state)
+            for body_kind in spec.block_kinds:
+                self.add_node_lc(explore, body_kind, 1, _INF, after_block_enter)
+
+        self.current_state = after_block_enter
+        return dummy_state
+
+    def add_up_transition(self, label: TransitionCondition | None = None) -> int:
+        cond: TransitionCondition = label if label is not None else NodeTransition.any()
+
+        if self.is_last_node():
+            q = self.current_state
+            self.add_any_rs_loop(q)
+            last_state = self.pda.new_state()
+            self.pda.add_transition(Transition(q, [], cond, [], last_state, []))
+            self.current_state = last_state
+            return last_state
+
+        if self.move_to_b:
+            return self.add_up_to_b_transition(cond)
+
+        return self.add_up_default_transition(cond)
+
+    def add_up_default_transition(self, cond: TransitionCondition) -> int:
+        next_state = self.pda.new_state()
+        to_pop = [StackAlphabet.INDENT] * self.depth
+        to_up = [NavigationAlphabet.PARENT] * self.depth + [NavigationAlphabet.RIGHT_SIBLING]
+        self.depth = 0
+        self.pda.add_transition(
+            Transition(self.current_state, to_pop, cond, to_up, next_state, [])
+        )
+        self.current_state = next_state
         return next_state
 
-    def visitStatement(self, ctx: Any) -> Any:
-        """Visit statement context and route compound or number wildcards appropriately.
+    def add_up_to_b_transition(self, cond: TransitionCondition) -> int:
+        saved_depth = self.move_to_b.pop() if self.move_to_b else 0
+        self.depth = saved_depth
 
-        Args:
-            ctx: Statement rule context.
+        q_before_end = self.current_state
 
-        Returns:
-            Any: Target state or child visitation result.
-        """
-        logger.trace(f"Visiting Stmt {hash(ctx)}: {ctx.getText()}")
-
-        # Handle multiple compound wildcard
-        lookahead_multiple_body = self.lookahead(ctx, self.grammar.Multiple_compound_wildcardContext)
-        if lookahead_multiple_body:
-            return self.visitMultiple_compound_wildcard(lookahead_multiple_body)
-
-        # Handle simple compound wildcard
-        lookahead_simple_wildcard = self.lookahead(ctx, self.grammar.Simple_wildcardContext)
-        if lookahead_simple_wildcard:
-            return self.visitSimple_wildcard(lookahead_simple_wildcard)
-
-        # Handle number wildcard
-        lookahead_number_wildcard = self.lookahead(ctx, self.grammar.Number_wildcardContext)
-        if lookahead_number_wildcard:
-            return self.visitNumber_wildcard(lookahead_number_wildcard)
-
-        return self.visitChildren(ctx)
-
-    def visitExpr_wildcard(self, ctx: Any) -> Any:
-        """Visit expression wildcard wrapper node.
-
-        Args:
-            ctx: Expression wildcard context.
-
-        Returns:
-            Any: Child visitor result.
-        """
-        return ctx.getChild(0).accept(self)
-
-    def visitStmt_wildcard(self, ctx: Any) -> Any:
-        """Visit statement wildcard wrapper node.
-
-        Args:
-            ctx: Statement wildcard context.
-
-        Returns:
-            Any: Child visitor result.
-        """
-        return ctx.getChild(0).accept(self)
-
-    def visitCompound_wildcard(self, ctx: Any) -> Any:
-        """Visit compound wildcard wrapper node.
-
-        Args:
-            ctx: Compound wildcard context.
-
-        Returns:
-            Any: Child visitor result.
-        """
-        return ctx.getChild(0).accept(self)
-
-    def visitSimple_wildcard(self, ctx: Any) -> int:
-        """Visit simple wildcard node and generate navigation transitions.
-
-        Args:
-            ctx: Simple wildcard context.
-
-        Returns:
-            int: Resulting state index.
-        """
-        return self._add_up_transition(ctx)
-
-    def visitNumber_wildcard(self, ctx: Any) -> int:
-        """Visit bounded numeric wildcard node ($[min, max]) and create repetition paths.
-
-        Args:
-            ctx: Number wildcard context.
-
-        Returns:
-            int: Target state index.
-
-        Raises:
-            ValueError: If the lower bound exceeds the upper bound.
-        """
-        numbers_node = ctx.getChild(0, self.grammar.Wildcard_numberContext)
-        low, high = self.visitWildcard_number(numbers_node)
-        logger.trace(f"Visiting Simple_wildcard with numbers: low={low}, high={high}")
-
-        if low > high:
-            logger.error(f"Invalid simple wildcard: low={low} > high={high}")
-            raise ValueError(f"Invalid simple wildcard: low={low} > high={high}")
-
-        for _ in range(1, low):
-            # Add transitions for low - 1
-            next_state = self.pda.new_state()
-            transition = Transition(
-                self.current_state,
-                '',
-                NodeTransition(''),
-                [NavigationAlphabet.RIGHT_SIBLING],
-                next_state,
-                '',
-            )
-            self.pda.add_transition(transition)
-            self.current_state = next_state
-
-        # We don't have optional nodes -> we fall back to basic behavior
-        if high <= low or high == math.inf:
-            return self._add_up_transition(ctx)
-
-        dummy_state = self.pda.new_state()
-        dummy_transition = Transition(self.current_state, "", NodeTransition(''), [], dummy_state, '')
-        self.pda.add_transition(dummy_transition)
-
-        for i in range(low, high):
-            # Add transitions for high - low
-            next_state = self.pda.new_state()
-
-            # There is a sibling
-            transition = Transition(
-                self.current_state,
-                '',
-                NodeTransition(''),
-                [NavigationAlphabet.RIGHT_SIBLING],
-                next_state,
-                '',
-            )
-            self.pda.add_transition(transition)
-
-            # No more siblings
-            up_transition = Transition(next_state, '', NodeTransition(''), [], dummy_state, '')
-            self.pda.add_transition(up_transition)
-            self.current_state = next_state
-
-        self.current_state = dummy_state
-        return self._add_up_transition(ctx)
-
-
-    def visitWildcard_number(self, ctx: Any) -> tuple[int, int | float]:
-        """Extract low and high integer range bounds from a wildcard number context.
-
-        Args:
-            ctx: Wildcard number rule context.
-
-        Returns:
-            tuple[int, int | float]: (low_bound, high_bound) limit tuple.
-        """
-        low = int(ctx.getChild(1).getText())
-        high = int(ctx.getChild(3).getText()) if ctx.getChild(3) and ctx.getChild(3).getText().isdigit() else math.inf
-
-        if ctx.COMMA() is None:
-            high = low
-
-        logger.trace(f"Visiting Wildcard_number: low={low}, high={high}")
-        if low > high:
-            logger.error(f"Invalid wildcard number: low={low} > high={high}")
-            return 1, 1
-
-        return low, high
-
-    def visitList_wildcard(self, ctx: Any) -> int:
-        """Add a right-sibling self-loop transition to match arbitrary sibling list items.
-
-        Args:
-            ctx: List wildcard context.
-
-        Returns:
-            int: Current state index.
-        """
-        self_transition = Transition(
-            self.current_state,
-            '',
-            NodeTransition(''),
-            [NavigationAlphabet.RIGHT_SIBLING],
-            self.current_state,
-            '',
+        match_state = self.pda.new_state()
+        self.pda.add_transition(
+            Transition(self.current_state, [], cond, [], match_state, [])
         )
-        self.pda.add_transition(self_transition)
-        return self.current_state
+        self.current_state = match_state
 
-    def visitTerminal(self, node: Any) -> int:
-        """Visit terminal AST leaf node and emit transition matching the node text/name.
+        self.pda.add_transition(
+            Transition(
+                self.current_state,
+                [StackAlphabet.INDENT],
+                NodeTransition.any(),
+                [NavigationAlphabet.PARENT],
+                self.current_state,
+                [],
+            )
+        )
 
-        Args:
-            node: Terminal node or context acting as a terminal.
+        next_state = self.pda.new_state()
+        self.pda.add_transition(
+            Transition(
+                self.current_state,
+                [StackAlphabet.BODY],
+                NodeTransition.any(),
+                [],
+                next_state,
+                [],
+            )
+        )
+        self.current_state = next_state
 
-        Returns:
-            int: Resulting state index.
-        """
-        if isinstance(node, TerminalNode):
-            logger.trace(f"Visiting terminal {node}")
-            node_text = str(node).strip()
-            node_transition = NodeTransition(node_text)
-        else:
-            logger.trace(f"Visiting {node.__class__.__name__} as terminal")
-            node_text = f"{node.__class__.__name__}/0,0"
-            node_transition = NodeTransition(node.__class__.__name__, 0, 0)
+        self.add_up_transition(None)
+        q_after = self.current_state
 
-        logger.trace(f"is last branch: {self.__is_last_branch}, current node: {node}, node text: {node_text}")
+        # Bypass transition for depth 0 (when `B` is already on top of stack).
+        self.pda.add_transition(
+            Transition(
+                q_before_end,
+                [StackAlphabet.BODY],
+                NodeTransition.any(),
+                [],
+                q_after,
+                [],
+            )
+        )
 
-        return self._add_up_transition(node, node_transition)
+        return match_state
 
-    def visitVar_wildcard(self, ctx: Any) -> int:
-        """Visit named wildcard variable ($variable) and register variable binding.
-
-        Args:
-            ctx: Named variable wildcard context.
-
-        Returns:
-            int: Resulting state index.
-        """
-        label = ctx.getText()
-        self.pda.named_wildcards.add(label)
-        self._add_up_transition(ctx, NamedTransition(f"{label}"))
-        return self.current_state
-
-    def visitContains_wildcard(self, ctx: Any) -> Any:
-        """Visit containment wildcard ($contains(...)) with body traversal transitions.
-
-        Args:
-            ctx: Contains wildcard context.
-
-        Returns:
-            Any: Target state index after visiting body.
-        """
-        self.add_body_transition()
-
-        logger.trace(f"Type of contains wildcard: {ctx.getChild(2).__class__.__name__}")
-        prune_tree = self.tree_pruner.visit(ctx)
-        return prune_tree.getChild(2).accept(self)
-
-    @abc.abstractmethod
-    def visitSimple_compound_wildcard(self, ctx: Any) -> Any:
-        """Visit simple compound wildcard ($*). Must be implemented by subclasses.
-
-        Args:
-            ctx: Simple compound wildcard context.
-        """
-        pass
-
-    @abc.abstractmethod
-    def visitMultiple_compound_wildcard(self, ctx: Any) -> Any:
-        """Visit multiple compound wildcard ($**). Must be implemented by subclasses.
-
-        Args:
-            ctx: Multiple compound wildcard context.
-        """
-        pass
-
-    def visitGenericMultiple_compound_wildcard(self, ctx: Any, blockChild: Any) -> int:
-        """Compile a multi-compound body wildcard with pushdown stack frame markers.
-
-        Args:
-            ctx: Multi-compound wildcard context.
-            blockChild: Child AST block statement to traverse within the compound scope.
-
-        Returns:
-            int: Target state index.
-
-        Raises:
-            Exception: If blockChild is None.
-        """
-        # Transition to push B on the stack
-        dummy_state = Generic_to_PDA.add_body_transition(self)
-
-        # Explore
-        if blockChild is None:
-            raise Exception("Body of multiple compound wildcard cannot be empty")
-        ret = blockChild.accept(self)
-
-        skip_transition = Transition(dummy_state, "B", NodeTransition(''), [], ret, 'B')
-        self.pda.add_transition(skip_transition)
-
-        return ret
-
-    def add_body_transition(self, allow_multiple_compound: bool = True) -> int:
-        """Push a block frame symbol 'B' on the stack and create compound navigation loops.
-
-        Args:
-            allow_multiple_compound: Whether to add full sibling/child exploratory cycles.
-
-        Returns:
-            int: State index representing the compound body entry.
-        """
+    def add_body_transition(self, allow_multiple_compound: bool) -> int:
         dummy_state = self.pda.new_state()
-        dummy_transition = Transition(self.current_state, "", NodeTransition(''), [], dummy_state, 'B')
-        self.pda.add_transition(dummy_transition)
+        self.pda.add_transition(
+            Transition(
+                self.current_state,
+                [],
+                NodeTransition.any(),
+                [],
+                dummy_state,
+                [StackAlphabet.BODY],
+            )
+        )
         self.current_state = dummy_state
+        self.move_to_b.append(self.depth)
 
-        self.move_to_B.append(self.depth)
-
-        # If we are in multiple compound mode, allow any combination of Right Sibling & Left Child transitions
         if allow_multiple_compound:
             next_state = self.pda.new_state()
-            child_transition = Transition(self.current_state, "", NodeTransition(''), [], next_state, '')
-            self.pda.add_transition(child_transition)
-
-            self_transition = Transition(
-                next_state, "", NodeTransition(''), [NavigationAlphabet.RIGHT_SIBLING], next_state, ''
-            )
-            self.pda.add_transition(self_transition)
-            back_transition = Transition(
-                next_state, "", NodeTransition(''), [NavigationAlphabet.LEFT_CHILD], self.current_state, 'I'
-            )
-            self.pda.add_transition(back_transition)
+            self.add_epsilon(self.current_state, next_state)
+            self.add_any_rs_loop(next_state)
+            self.add_any_lc(next_state, self.current_state)
             self.current_state = next_state
 
         return dummy_state
 
-    def _add_up_transition(self, node: Any, label: TransitionCondition | None = None) -> int:
-        """Add ascend/parent navigation transitions matching current stack indentation depth.
+    def emit_skippable_stmt_loop_if_needed(self, arena: TreeArena, node_id: NodeId) -> None:
+        if arena.is_stmt(node_id):
+            if not self.restrict_stmt:
+                self.add_any_rs_loop(self.current_state)
+            else:
+                self.restrict_stmt = False
 
-        Args:
-            node: Current parse tree node being ascended from.
-            label: Transition condition symbol or None for an empty node transition.
+    def visit_zero_or_more_container(
+        self, arena: TreeArena, node_id: NodeId, open_ch: str, close_ch: str
+    ) -> int | None:
+        node = arena.nodes[node_id]
+        kids = node.children
+        if len(kids) != 1:
+            return None
+        sole = kids[0]
+        skind = arena.nodes[sole].kind
 
-        Returns:
-            int: Newly created target state index.
-        """
-        if label is None:
-            label = NodeTransition('')
+        if skind == "multiple_wildcard":
+            if arena.is_stmt(node_id):
+                self.emit_skippable_stmt_loop_if_needed(arena, node_id)
+            return self.add_up_transition(NodeTransition(node.kind, 0, _INF))
 
-        if self._is_last_node():
-            logger.debug(f"Node {node} is the last node in the tree, adding transition to the end")
-            self_transition = Transition(
-                self.current_state,
-                '',
-                NodeTransition(''),
-                [NavigationAlphabet.RIGHT_SIBLING],
-                self.current_state,
-                '',
-            )
-            self.pda.add_transition(self_transition)
+        if skind == "number_wildcard":
+            low, high = self.parse_number_bounds(arena.text(sole), open_ch, close_ch)
+            if low == 0:
+                if arena.is_stmt(node_id):
+                    self.emit_skippable_stmt_loop_if_needed(arena, node_id)
+                entry_state = self.current_state
+                saved_depth = self.depth
+                saved_move_to_b = list(self.move_to_b)
+                saved_last = self.is_last_branch
 
-            last_state = self.pda.new_state()
-            transition = Transition(self.current_state, '', label, [], last_state, '')
-            self.pda.add_transition(transition)
-            self.current_state = last_state
-            return last_state
+                # Path A: 0 children
+                zero_match = self.pda.new_state()
+                self.pda.add_transition(
+                    Transition(
+                        entry_state,
+                        [],
+                        NodeTransition.exact(node.kind, 0),
+                        [],
+                        zero_match,
+                        [],
+                    )
+                )
+                self.current_state = zero_match
+                zero_end = self.add_up_transition(None)
 
-        if len(self.move_to_B) > 0:
-            return self._add_up_to_B_transition(label)
+                if high == 0:
+                    return zero_end
 
-        return self._add_up_default_transition(label)
+                # Path B: >= 1 children
+                self.current_state = entry_state
+                self.depth = saved_depth
+                self.move_to_b = saved_move_to_b
+                self.is_last_branch = saved_last
 
-    def _add_up_default_transition(self, label: TransitionCondition) -> int:
-        """Add standard parent ascent popping 'I' symbols based on current depth.
+                child_enter = self.pda.new_state()
+                self.add_node_lc(entry_state, node.kind, 1, high, child_enter)
+                self.current_state = child_enter
+                self.depth = saved_depth + 1
+                self.visit_number_wildcard(1, high, True)
+                non_zero_end = self.current_state
 
-        Args:
-            label: Transition condition to evaluate.
-
-        Returns:
-            int: Target state index.
-        """
-        next_state = self.pda.new_state()
-        to_pop = 'I' * self.depth
-        to_up = [NavigationAlphabet.PARENT] * self.depth
-        self.depth = 0
-        transition = Transition(
-            self.current_state,
-            to_pop,
-            label,
-            to_up + [NavigationAlphabet.RIGHT_SIBLING],
-            next_state,
-            '',
-        )
-        self.pda.add_transition(transition)
-        self.current_state = next_state
-        return next_state
-
-    def _add_up_to_B_transition(self, label: TransitionCondition) -> int:
-        """Add upward navigation popping to the nearest compound body 'B' stack frame.
-
-        Args:
-            label: Transition condition to evaluate.
-
-        Returns:
-            int: Intermediate match state index.
-        """
-        depth = self.move_to_B.pop()
-        self.depth = depth
-
-        q_before_end = self.current_state
-
-        # Commit to an intermediate state
-        match_state = self.pda.new_state()
-        match_transition = Transition(self.current_state, '', label, [], match_state, '')
-        self.pda.add_transition(match_transition)
-        self.current_state = match_state
-
-        # Move up as many times as there I on the stack and consume them
-        up_transition = Transition(
-            self.current_state, 'I', NodeTransition(''), [NavigationAlphabet.PARENT], self.current_state, ''
-        )
-        self.pda.add_transition(up_transition)
-
-        # Consume the B from the stack
-        next_state = self.pda.new_state()
-        next_transition = Transition(self.current_state, 'B', NodeTransition(''), [], next_state, '')
-        self.pda.add_transition(next_transition)
-        self.current_state = next_state
-
-        self._add_up_transition(None)
-        q_after = self.current_state
-
-        # Add a bypass transition for depth 0 (where B is on top of stack)
-        bypass_transition = Transition(q_before_end, 'B', NodeTransition(''), [], q_after, '')
-        self.pda.add_transition(bypass_transition)
-
-        return match_state
-
-    def _is_last_node(self) -> bool:
-        """Check whether the current branch is the final branch of the pattern tree.
-
-        Returns:
-            bool: True if on the terminal branch.
-        """
-        return self.__is_last_branch
-
-    def handle_empty_list(self, ctx: Any) -> Any:
-        """Handle zero-element matching when list wildcard is present in list context.
-
-        Args:
-            ctx: Parse tree context containing a potential list.
-
-        Returns:
-            Any: Target state index or child visit result.
-        """
-        list_wildcard = self.lookahead(ctx, self.grammar.List_wildcardContext)
-        if list_wildcard is not None:
-            # If the list wildcard is the only statement in the list, we need to add a transition to handle 0 elements
-            logger.trace("Handling empty list")
-            return self._add_up_transition(ctx)
-        return self.visitChildren(ctx)
-
-    @staticmethod
-    def lookahead(ctx: Any, clazz: type[T] | tuple[type[T], ...], predicate: Any = None) -> T | None:
-        """Search descendants of ctx for an instance of clazz along a single-child chain.
-
-        Args:
-            ctx: Root context node to search downward from.
-            clazz: Expected class type or tuple of class types.
-            predicate: Optional filter callable returning bool.
-
-        Returns:
-            T | None: First matching descendant node, or None if not found.
-        """
-        curr = ctx
-        while curr is not None:
-            if isinstance(curr, clazz):
-                return curr
-            children = getattr(curr, 'children', None)
-            if children is None or len(children) != 1:
-                return None
-            if predicate is not None and not predicate(curr):
-                return None
-            curr = children[0]
+                if saved_last:
+                    unified = self.pda.new_state()
+                    self.add_epsilon(zero_end, unified)
+                    self.add_epsilon(non_zero_end, unified)
+                    self.current_state = unified
+                    return unified
+                self.add_epsilon(zero_end, non_zero_end)
+                self.current_state = non_zero_end
+                return non_zero_end
         return None
 
-    @staticmethod
-    def lookbehind(ctx: Any, clazz: type[T] | tuple[type[T], ...]) -> T | None:
-        """Traverse ancestor parentCtx references to find an instance of clazz.
+    def visit_terminal(self, arena: TreeArena, node_id: NodeId) -> int:
+        node = arena.nodes[node_id]
+        if node.is_block_end:
+            cond = NodeTransition.exact("BlockEnd", 0)
+        elif node.kind == "<EOF>":
+            cond = NodeTransition.exact("<EOF>", 1)
+        elif not node.is_named:
+            cond = NodeTransition.exact(node.text.strip(), 1)
+        elif node.kind in _EMPTY_PRUNED_CONTAINERS:
+            cond = NodeTransition.exact(node.kind, 0)
+        elif not node.children:
+            cond = NodeTransition.with_text(node.kind, node.text.strip(), 0)
+        else:
+            cond = NodeTransition.exact(node.kind, 0)
+        return self.add_up_transition(cond)
 
-        Args:
-            ctx: Starting context node.
-            clazz: Expected ancestor class type or tuple of types.
+    def visit_simple_wildcard(self) -> int:
+        return self.add_up_transition(None)
 
-        Returns:
-            T | None: First matching ancestor node, or None if root reached.
-        """
-        if isinstance(ctx, clazz):
-            return ctx
-        if not hasattr(ctx, 'parentCtx'):
-            return None
-        return Generic_to_PDA.lookbehind(ctx.parentCtx, clazz)
+    def visit_var_wildcard(self, name: str) -> int:
+        self.pda.named_wildcards.add(name)
+        return self.add_up_transition(NamedTransition(name))
 
+    def visit_list_wildcard(self) -> int:
+        q = self.current_state
+        self.add_any_rs_loop(q)
+        return q
+
+    def visit_number_wildcard(
+        self, low: int, high: int | float, is_last_in_parent: bool
+    ) -> int:
+        if high != _INF and low > high:
+            raise ValueError(f"Invalid number wildcard bounds: low={low} > high={high}")
+
+        if low == 0:
+            if high == 0:
+                if is_last_in_parent:
+                    return self.add_up_transition(None)
+                return self.current_state
+            if high == _INF:
+                return self.visit_list_wildcard()
+            h = int(high)
+            done_state = self.pda.new_state()
+            self.add_epsilon(self.current_state, done_state)
+            cur = self.current_state
+            steps = range(1, h) if is_last_in_parent else range(0, h)
+            for _ in steps:
+                nxt = self.pda.new_state()
+                self.pda.add_transition(
+                    Transition(
+                        cur,
+                        [],
+                        NodeTransition.any(),
+                        [NavigationAlphabet.RIGHT_SIBLING],
+                        nxt,
+                        [],
+                    )
+                )
+                self.add_epsilon(nxt, done_state)
+                cur = nxt
+            self.current_state = done_state
+            if is_last_in_parent:
+                return self.add_up_transition(None)
+            return done_state
+
+        for _ in range(1, low):
+            next_state = self.pda.new_state()
+            self.pda.add_transition(
+                Transition(
+                    self.current_state,
+                    [],
+                    NodeTransition.any(),
+                    [NavigationAlphabet.RIGHT_SIBLING],
+                    next_state,
+                    [],
+                )
+            )
+            self.current_state = next_state
+
+        if high != _INF and high <= low:
+            return self.add_up_transition(None)
+        if high == _INF:
+            self.visit_list_wildcard()
+            return self.add_up_transition(None)
+
+        h = int(high)
+        dummy_state = self.pda.new_state()
+        self.add_epsilon(self.current_state, dummy_state)
+        for _ in range(low, h):
+            next_state = self.pda.new_state()
+            self.pda.add_transition(
+                Transition(
+                    self.current_state,
+                    [],
+                    NodeTransition.any(),
+                    [NavigationAlphabet.RIGHT_SIBLING],
+                    next_state,
+                    [],
+                )
+            )
+            self.add_epsilon(next_state, dummy_state)
+            self.current_state = next_state
+        self.current_state = dummy_state
+        return self.add_up_transition(None)
+
+
+__all__ = ["BranchFrame", "CompoundWildcardSpec", "Generic_to_PDA", "GrammarSpec"]

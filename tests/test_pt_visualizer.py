@@ -1,6 +1,5 @@
 import pytest
 from unittest.mock import MagicMock, patch
-from antlr4.tree.Tree import TerminalNode, ErrorNode
 from pyttern.visualizer.pt_visualizer import (
     get_node_style, 
     parse_intervals, 
@@ -87,7 +86,7 @@ def test_visualize_parse_tree_highlights(mock_digraph_class):
     found_green = False
     for call in mock_dot.node.call_args_list:
         args, kwargs = call
-        if "\n<File_input>" in args[1] and args[1].startswith("0\n"):
+        if ("\n<File_input>" in args[1] or "\n<module>" in args[1]) and args[1].startswith("0\n"):
             if kwargs.get('fillcolor') == '#008000':
                 found_green = True
     assert found_green

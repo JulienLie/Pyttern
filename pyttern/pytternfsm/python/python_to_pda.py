@@ -1,448 +1,309 @@
-"""Python pattern-to-PDA compiler translating Python AST patterns into Pushdown Automata."""
+"""Python pattern-to-PDA compiler translating `tree-sitter-pyttern` TreeArenas into PDAs."""
+
 from __future__ import annotations
 
-import math
-from typing import Any, Optional
+from typing import TYPE_CHECKING
 
-from loguru import logger
+from ..generic_to_pda import CompoundWildcardSpec, Generic_to_PDA, GrammarSpec
+from ...simulator.pda.PDA import PDA
+from ...treesitter.tree_arena import NodeId, TreeArena
 
-from .tree_pruner import BlockEndContext, TreePruner
-from ...antlr.python import Python3Parser, Python3ParserVisitor
-from ...simulator.pda.PDA_alphabets import NavigationAlphabet
-from ...simulator.pda.transition import NamedTransition, NodeTransition, Transition
-from ...subpattern.SubPattern import SubPatternCallContext
-from ...subpattern.catalog import SubPatternCatalog
-from ..generic_to_pda import Generic_to_PDA
+if TYPE_CHECKING:
+    from ...subpattern.catalog import SubPatternCatalog
+
+PYTHON_GRAMMAR = GrammarSpec(
+    bound_open="{",
+    bound_close="}",
+    unbounded_containers=frozenset(
+        {
+            "module",
+            "block",
+            "if_statement",
+            "try_statement",
+            "match_statement",
+            "decorated_definition",
+            "comparison_operator",
+        }
+    ),
+    unbounded_container_min=1,
+    unbounded_child_wildcards=frozenset(
+        {"multiple_wildcard", "call_wildcard", "compound_call_wildcard"}
+    ),
+    list_containers=frozenset(
+        {"parameters", "argument_list", "list", "tuple", "set", "dictionary"}
+    ),
+)
+
+PYTHON_COMPOUND_SPEC = CompoundWildcardSpec(
+    block_kinds=("block",),
+    compound_stmt_kinds=None,
+    clause_kinds=(
+        "elif_clause",
+        "else_clause",
+        "except_clause",
+        "finally_clause",
+        "case_clause",
+    ),
+    allow_bare_block=False,
+    block_depth_increment=1,
+    require_non_empty_block=False,
+)
 
 
-def _is_trace_enabled() -> bool:
-    return any(h._levelno <= 5 for h in logger._core.handlers.values()) if logger._core.handlers else False
+class Python_to_PDA(Generic_to_PDA):
+    """Compiles a pruned `tree-sitter-pyttern` `TreeArena` into a dictionary of PDAs."""
 
+    def __init__(
+        self,
+        catalog: SubPatternCatalog | None = None,
+        prune_type_annotations: bool = True,
+        is_statement_site: bool = True,
+    ) -> None:
+        super().__init__()
+        self.catalog: SubPatternCatalog | None = catalog
+        self.prune_type_annotations: bool = prune_type_annotations
+        self.root_is_statement: bool = is_statement_site
 
-def _is_debug_enabled() -> bool:
-    return any(h._levelno <= 10 for h in logger._core.handlers.values()) if logger._core.handlers else False
+    def compile(self, arena: TreeArena) -> dict[str, PDA]:
+        """Compile `arena` starting at `arena.root` into `{ '__main__': PDA, ... }`."""
+        self.visit_node(arena, arena.root)
+        return self.finalize()
 
+    def visit(self, arena: TreeArena) -> dict[str, PDA]:
+        """Compatibility alias for `compile(arena)`."""
+        return self.compile(arena)
 
-class Python_to_PDA(Generic_to_PDA, Python3ParserVisitor):
-    """Compiles Python AST patterns into Pushdown Automata (PDAs)."""
+    def visit_node(self, arena: TreeArena, node_id: NodeId) -> int:
+        node = arena.nodes[node_id]
 
-    def __init__(self, catalog: Optional[SubPatternCatalog] = None) -> None:
-        """Initialize the Python compiler with grammar rules, skippable nodes, and pruner."""
-        grammar = Python3Parser
-        skippable_nodes = [
-            "StmtContext"
-        ]
-        remove_double_wildcard = [
-            grammar.List_wildcardContext,
-            grammar.Double_wildcardContext
-        ]
-        tree_pruner = TreePruner()
-        self._subpattern_call_counter = 0
+        if node.is_block_end:
+            return self.visit_block_end(arena, node_id)
 
-        super().__init__(grammar, skippable_nodes, remove_double_wildcard, tree_pruner)
-        self.catalog = catalog if catalog is not None else SubPatternCatalog()
+        kind = node.kind
+        if kind in PYTHON_GRAMMAR.list_containers:
+            res = self.visit_zero_or_more_container(
+                arena, node_id, PYTHON_GRAMMAR.bound_open, PYTHON_GRAMMAR.bound_close
+            )
+            if res is not None:
+                return res
+            return self.visit_children(arena, node_id)
 
-    def _next_call_id(self) -> int:
-        self._subpattern_call_counter += 1
-        return self._subpattern_call_counter
+        if kind == "simple_wildcard":
+            return self.visit_simple_wildcard()
+        if kind == "var_wildcard":
+            self.emit_skippable_stmt_loop_if_needed(arena, node_id)
+            raw = arena.text(node_id).strip()
+            name = raw[1:].strip() if raw.startswith("?") else raw
+            return self.visit_var_wildcard(name)
+        if kind == "multiple_wildcard":
+            return self.visit_multiple_wildcard(arena, node_id)
+        if kind == "number_wildcard":
+            low, high = self.parse_number_bounds(
+                arena.text(node_id), PYTHON_GRAMMAR.bound_open, PYTHON_GRAMMAR.bound_close
+            )
+            parent_id = arena.parent(node_id)
+            is_last = parent_id is not None and arena.nodes[parent_id].children[-1] == node_id
+            return self.visit_number_wildcard(low, high, is_last)
+        if kind == "contains_wildcard":
+            self.emit_skippable_stmt_loop_if_needed(arena, node_id)
+            return self.visit_contains_wildcard(arena, node_id)
+        if kind == "compound_wildcard":
+            return self.visit_compound_wildcard(arena, node_id)
+        if kind == "multiple_compound_wildcard":
+            return self.visit_multiple_compound_wildcard(arena, node_id)
+        if kind in ("call_wildcard", "compound_call_wildcard"):
+            return self.visit_call_wildcard(arena, node_id)
+        return self.visit_children(arena, node_id)
 
-    def define_boundaries(self, ctx: Any) -> tuple[int, int | float]:
-        """Compute the minimum down and maximum up traversal bounds for an AST context.
+    def visit_children(self, arena: TreeArena, node_id: NodeId) -> int:
+        node = arena.nodes[node_id]
+        if not node.children:
+            return self.visit_terminal(arena, node_id)
 
-        Args:
-            ctx: Python AST rule context.
+        children = self.prepare_children(arena, node_id, PYTHON_GRAMMAR)
+        down, up = self.define_boundaries(arena, node_id, PYTHON_GRAMMAR)
 
-        Returns:
-            tuple[int, int | float]: (down_limit, up_limit) bounds.
-        """
-        trace_enabled = _is_trace_enabled()
-        if trace_enabled:
-            logger.trace(f"Defining boundaries for {ctx.__class__.__name__} {hash(ctx)}: {ctx.getText()}")
-        down = up = 0
-        if isinstance(ctx, (self.grammar.File_inputContext, self.grammar.BlockContext)):
-            if trace_enabled:
-                logger.trace(f"Context {ctx.__class__.__name__} is a file input or block, setting boundaries to 1 and inf")
-            down = 1
-            up = math.inf
-        elif isinstance(ctx, self.grammar.If_stmtContext):
-            if trace_enabled:
-                logger.trace(f"Context {ctx.__class__.__name__} is an if statement, setting boundaries to 1 and inf")
-            down = 1
-            up = math.inf
-        elif isinstance(ctx, self.grammar.ExprContext):  # TODO: generalize this probably
-            if trace_enabled:
-                logger.trace(f"Context {ctx.__class__.__name__} is an Expression context, setting boundaries to 1 and inf")
-            down = 1
-            up = math.inf
+        self.emit_skippable_stmt_loop_if_needed(arena, node_id)
+
+        next_state = self.pda.new_state()
+        self.add_node_lc(self.current_state, node.kind, down, up, next_state)
+        self.current_state = next_state
+
+        frame = self.enter_branch()
+        last_idx = len(children) - 1
+        for i, cid in enumerate(children):
+            if i == last_idx:
+                self.restore_for_last_child(frame, 1)
+            self.visit_node(arena, cid)
+
+        return next_state
+
+    def visit_multiple_wildcard(self, arena: TreeArena, node_id: NodeId) -> int:
+        parent_id = arena.parent(node_id)
+        if parent_id is None:
+            return self.current_state
+        parent = arena.nodes[parent_id]
+        if parent.kind == "block":
+            if parent.children[-1] == node_id:
+                return self.add_up_transition(None)
+            return self.current_state
+        if parent.kind == "module":
+            return self.current_state
+        return self.visit_list_wildcard()
+
+    def visit_contains_wildcard(self, arena: TreeArena, node_id: NodeId) -> int:
+        self.add_body_transition(True)
+        inner_id = next(
+            (cid for cid in arena.nodes[node_id].children if arena.nodes[cid].is_named),
+            None,
+        )
+        if inner_id is None:
+            raise ValueError("Empty contains_wildcard")
+        return self.visit_node(arena, inner_id)
+
+    def visit_compound_wildcard(self, arena: TreeArena, node_id: NodeId) -> int:
+        node = arena.nodes[node_id]
+        block_id = next(
+            (cid for cid in node.children if arena.nodes[cid].kind == "block"),
+            None,
+        )
+        if block_id is None:
+            raise ValueError("Missing block body in compound_wildcard")
+
+        num_id = next(
+            (cid for cid in node.children if arena.nodes[cid].kind == "wildcard_number"),
+            None,
+        )
+        if num_id is not None:
+            min_d, max_d = self.parse_number_bounds(
+                arena.text(num_id), PYTHON_GRAMMAR.bound_open, PYTHON_GRAMMAR.bound_close
+            )
         else:
-            for child in ctx.children:
-                if self.lookahead(
-                    child,
-                    (self.grammar.Double_wildcardContext, self.grammar.List_wildcardContext, self.grammar.Subpattern_callContext),
-                ) is not None:
-                    if trace_enabled:
-                        logger.trace(f"Child {child.__class__.__name__} is a double wildcard or subpattern call, setting boundaries to 0 and inf")
-                    up = math.inf
-                    continue
+            min_d, max_d = (1, 1)
 
-                only_wildcard = lambda c: "wildcard" in c.__class__.__name__
-                everything = lambda _: True
-                predicate = everything if "list" in ctx.__class__.__name__ else only_wildcard
+        dummy_state = self.build_compound_wildcard_entry(
+            arena, node_id, min_d, max_d, PYTHON_COMPOUND_SPEC
+        )
+        ret = self.visit_block_children_only(arena, block_id)
+        if max_d == 0:
+            self.add_body_epsilon(dummy_state, ret)
+        return ret
 
-                simple_node = self.lookahead(child, self.grammar.Number_wildcardContext, predicate)
-                if simple_node is not None:
-                    numbers_node = simple_node.getChild(0, self.grammar.Wildcard_numberContext)
-                    if numbers_node is not None:
-                        if trace_enabled:
-                            logger.trace(f"Child {child.__class__.__name__} has wildcard numbers, visiting numbers node")
-                        min_n, max_n = numbers_node.accept(self)
-                        up += max_n
-                        down += min_n
-                        continue
-                down += 1
-                up += 1
+    def visit_multiple_compound_wildcard(self, arena: TreeArena, node_id: NodeId) -> int:
+        block_id = next(
+            (cid for cid in arena.nodes[node_id].children if arena.nodes[cid].kind == "block"),
+            None,
+        )
+        if block_id is None:
+            raise ValueError("Body of multiple compound wildcard cannot be empty")
+        dummy_state = self.add_body_transition(True)
+        ret = self.visit_node(arena, block_id)
+        self.add_body_epsilon(dummy_state, ret)
+        return ret
 
-        return down, up
-
-    def _find_direct_subpattern_calls(self, node: Any) -> list[Any]:
-        """Recursively find direct subpattern call nodes without entering nested blocks.
-
-        Args:
-            node: Parse tree node.
-
-        Returns:
-            list[Any]: Matching subpattern call context nodes.
-        """
-        if isinstance(node, Python3Parser.Subpattern_callContext):
-            return [node]
-        if isinstance(node, Python3Parser.BlockContext):
-            return []
-        if not hasattr(node, "children") or node.children is None:
-            return []
-        calls = []
-        for child in node.children:
-            calls.extend(self._find_direct_subpattern_calls(child))
-        return calls
-
-    def visitBlockEnd(self, ctx: BlockEndContext) -> Any:
-        """Visit synthetic block end node and attach right-sibling loop transition.
-
-        Args:
-            ctx: BlockEndContext instance.
-
-        Returns:
-            Any: Child visit result.
-        """
-        if _is_debug_enabled():
-            logger.debug("Visiting BlockEnd")
-        node = self.current_state
-        self_transition = Transition(node, "", NodeTransition(""), [NavigationAlphabet.RIGHT_SIBLING], node, "")
-        self.pda.add_transition(self_transition)
-        return self.visitChildren(ctx)
+    def visit_block_children_only(self, arena: TreeArena, block_id: NodeId) -> int:
+        children = self.prepare_children(arena, block_id, PYTHON_GRAMMAR)
+        frame = self.enter_branch()
+        last_idx = len(children) - 1
+        for i, cid in enumerate(children):
+            if i == last_idx:
+                self.restore_for_last_child(frame, PYTHON_COMPOUND_SPEC.block_depth_increment)
+            self.visit_node(arena, cid)
+        return self.current_state
 
     @staticmethod
-    def _extract_subpattern_args(subpattern_call: Any) -> list[str]:
-        """Extract argument variable names from a subpattern call node.
-
-        Args:
-            subpattern_call: Subpattern_callContext AST node.
-
-        Returns:
-            list[str]: Cleaned argument parameter names without leading '$' or '?'.
-        """
-        args_container = subpattern_call.subpattern_args()
-        if args_container is not None and args_container.subpattern_arg() is not None:
-            return [arg_node.getChild(0).getText()[1:] for arg_node in args_container.subpattern_arg()]
-        return []
-
-    def visitFile_input(self, ctx: Python3Parser.File_inputContext) -> Any:
-        """Visit top-level file input and handle file-level subpattern invocations.
-
-        Args:
-            ctx: File_input context.
-
-        Returns:
-            Any: Compiled PDA entry transition result or standard child visit.
-        """
-        lookahead_compound = self.lookahead(ctx, Python3Parser.Compound_subpattern_callContext)
-        if lookahead_compound is not None:
-            subpattern_call = lookahead_compound.subpattern_call()
-        else:
-            subpattern_call = self.lookahead(ctx, Python3Parser.Subpattern_callContext)
-
-        if _is_trace_enabled():
-            logger.trace(f"Checking for subpatterns in {ctx.getText()} -> {subpattern_call}")
-
-        if subpattern_call:
-            name = subpattern_call.NAME().getText()
-            subpattern = self.catalog.get(name)
-            if subpattern is None:
-                raise ValueError(f"Calling {name} subpattern, but was not loaded. Available subpatterns: {list(self.catalog.keys())}")
-            logger.debug(f"Handling {subpattern} at block level")
-
-            body = lookahead_compound.block() if lookahead_compound is not None else None
-            args_names = self._extract_subpattern_args(subpattern_call)
-
-            call_id = self._next_call_id()
-            context = SubPatternCallContext(ctx, body=body, args=args_names, call_id=call_id)
-            from ...language_processors.python_processor import PythonProcessor
-            transformations = self.catalog.get_or_compile(name, context, PythonProcessor())
-            self.dict_pda.update(transformations)
-
-            new_state = subpattern.generate_pda(self.pda, args_names, self.current_state, context_type=type(ctx), call_id=call_id)
-            self.current_state = new_state
-            return self._add_up_transition(NodeTransition(ctx.__class__.__name__))
-
-        return super().visitFile_input(ctx)
-
-    def visitStmt(self, ctx: Python3Parser.StmtContext) -> Any:
-        """Visit statement context and route subpattern calls or double wildcards.
-
-        Args:
-            ctx: Stmt context node.
-
-        Returns:
-            Any: Target state index.
-
-        Raises:
-            ValueError: If a called subpattern is not registered.
-        """
-        if _is_trace_enabled():
-            logger.trace(f"Visiting Stmt {hash(ctx)}: {ctx.getText()}")
-
-        lookahead_double_wildcard = self.lookahead(ctx, self.grammar.Double_wildcardContext)
-        if lookahead_double_wildcard:
-            return self.visitDouble_wildcard(lookahead_double_wildcard)
-
-        lookahead_compound = self.lookahead(ctx, Python3Parser.Compound_subpattern_callContext)
-        if lookahead_compound is not None:
-            lookahead_call_transition = lookahead_compound.subpattern_call()
-        else:
-            lookahead_call_transition = self.lookahead(ctx, Python3Parser.Subpattern_callContext)
-
-        if lookahead_call_transition:
-            name = lookahead_call_transition.NAME().getText()
-            subpattern = self.catalog.get(name)
-            if subpattern is None:
-                logger.error(f"Calling {name} subpattern, but was not loaded. Available subpatterns: {list(self.catalog.keys())}")
-                raise ValueError(f"Calling {name} subpattern, but was not loaded. Available subpatterns: {list(self.catalog.keys())}")
-
-            body = lookahead_compound.block() if lookahead_compound is not None else None
-            args_names = self._extract_subpattern_args(lookahead_call_transition)
-
-            call_id = self._next_call_id()
-            context = SubPatternCallContext(ctx, body=body, args=args_names, call_id=call_id)
-            from ...language_processors.python_processor import PythonProcessor
-            transformations = self.catalog.get_or_compile(name, context, PythonProcessor())
-            self.dict_pda.update(transformations)
-
-            new_state = subpattern.generate_pda(self.pda, args_names, self.current_state, context_type=type(ctx), call_id=call_id)
-            self.current_state = new_state
-
-            self._restrict_stmt = True
-            if _is_trace_enabled():
-                logger.trace("Restricting self transition on next stmt")
-            return self.current_state
-
-        return super().visitStatement(ctx)
-
-    def visitAtom_wildcard(self, ctx: Python3Parser.Atom_wildcardContext) -> Any:
-        """Visit atom wildcard context node and delegate to child.
-
-        Args:
-            ctx: Atom wildcard context.
-
-        Returns:
-            Any: Result of visiting child wildcard node.
-        """
-        return ctx.getChild(0).accept(self)
-
-    def visitExpr(self, ctx: Python3Parser.ExprContext) -> Any:
-        """Visit expression context and compile subpatterns or delegate to children.
-
-        Args:
-            ctx: Expr context node.
-
-        Returns:
-            Any: Target state or child visit result.
-
-        Raises:
-            ValueError: If a called subpattern is not registered.
-        """
-        wildcard = self.lookahead(ctx, (Python3Parser.Number_wildcardContext))
-        if wildcard is not None:
-            return wildcard.accept(self)
-
-        subpattern_call = self.lookahead(ctx, Python3Parser.Subpattern_callContext)
-        if subpattern_call is not None:
-            name = subpattern_call.NAME().getText()
-            subpattern = self.catalog.get(name)
-            if subpattern is None:
-                raise ValueError(f"Calling {name} subpattern, but was not loaded. Available subpatterns: {list(self.catalog.keys())}")
-
-            args_names = self._extract_subpattern_args(subpattern_call)
-            call_id = self._next_call_id()
-            context = SubPatternCallContext(ctx, body=None, args=args_names, call_id=call_id)
-            from ...language_processors.python_processor import PythonProcessor
-            transformations = self.catalog.get_or_compile(name, context, PythonProcessor())
-            self.dict_pda.update(transformations)
-
-            new_state = subpattern.generate_pda(self.pda, args_names, self.current_state, context_type=type(ctx), call_id=call_id)
-            self.current_state = new_state
-            return self._add_up_transition(ctx)
-
-        return self.visitChildren(ctx)
-
-    def visitSimple_compound_wildcard(self, ctx: Python3Parser.Simple_compound_wildcardContext) -> Any:
-        """Visit simple compound wildcard ($*) and link downward and right-sibling transitions.
-
-        Args:
-            ctx: Simple compound wildcard context node.
-
-        Returns:
-            Any: Result of visiting child block context.
-        """
-        # Go to children
-        child_state = self.pda.new_state()
-        child_transition = Transition(self.current_state, "", NodeTransition(''), [NavigationAlphabet.LEFT_CHILD],
-                                                                             child_state, 'I')
-        self.pda.add_transition(child_transition)
-        self.current_state = child_state
-        self.depth += 1
-
-        # Find body node
-        self_transition = Transition(child_state, "", NodeTransition(''), [NavigationAlphabet.RIGHT_SIBLING],
-                                                                     child_state, '')
-        self.pda.add_transition(self_transition)
-
-        # Explore body
-        return ctx.getChild(0, self.grammar.BlockContext).accept(self)
-
-    def visitDouble_wildcard(self, ctx: Python3Parser.Double_wildcardContext) -> int:
-        """Visit double wildcard ($$) and add upward transition if it terminates parent block.
-
-        Args:
-            ctx: Double wildcard context.
-
-        Returns:
-            int: Current state index.
-        """
-        # Handle a case when the double wildcard is the only statement
-        parent_block = self.lookbehind(ctx, self.grammar.BlockContext)
-        if parent_block is None:
-            logger.error("Double wildcard not in a block")
-            return self.current_state
-
-        last_child = parent_block.getChild(parent_block.getChildCount() - 1)
-        maybe_this = self.lookahead(last_child, self.grammar.Double_wildcardContext)
-        if maybe_this is not None and maybe_this == ctx:
-            # If the double wildcard is the last statement of the block, we need to add a transition to the end of the
-            # block
-            self._add_up_transition(ctx)
-        return self.current_state
-
-    def visitParameters(self, ctx: Python3Parser.ParametersContext) -> Any:
-        """Visit formal parameters context and handle empty list wildcard cases.
-
-        Args:
-            ctx: Parameters context.
-
-        Returns:
-            Any: Target state or child visit result.
-        """
-        return self.handle_empty_list(ctx)
-
-    def visitVarargslist(self, ctx: Python3Parser.VarargslistContext) -> Any:
-        """Visit variable argument list context and handle empty list cases.
-
-        Args:
-            ctx: Varargslist context.
-
-        Returns:
-            Any: Target state or child visit result.
-        """
-        return self.handle_empty_list(ctx)
-
-    def visitArgument(self, ctx: Python3Parser.ArgumentContext) -> Any:
-        """Visit call argument context and handle empty list cases.
-
-        Args:
-            ctx: Argument context.
-
-        Returns:
-            Any: Target state or child visit result.
-        """
-        return self.handle_empty_list(ctx)
-
-    def visitVar_wildcard(self, ctx: Python3Parser.Var_wildcardContext) -> int:
-        """Visit named wildcard variable ($var) and record variable binding in PDA.
-
-        Args:
-            ctx: Named variable wildcard context.
-
-        Returns:
-            int: Current state index.
-        """
-        label = ctx.NAME().getText()
-        self.pda.named_wildcards.add(label)
-        self._add_up_transition(ctx, NamedTransition(f"{label}"))
-        return self.current_state
-
-    def visitMultiple_compound_wildcard(self, ctx: Python3Parser.Multiple_compound_wildcardContext) -> Any:
-        """Visit multiple compound wildcard ($**) and delegate to generic handler.
-
-        Args:
-            ctx: Multiple compound wildcard context.
-
-        Returns:
-            Any: Target state index.
-        """
-        blockChild = ctx.getChild(0, self.grammar.BlockContext)
-        return super().visitGenericMultiple_compound_wildcard(ctx, blockChild)
-
-    def visitSubpattern_call(self, ctx: Python3Parser.Subpattern_callContext) -> int:
-        """Compile a subpattern call invocation into PDA transitions.
-
-        Args:
-            ctx: Subpattern call context node.
-
-        Returns:
-            int: Newly generated target state index.
-
-        Raises:
-            ValueError: If subpattern is not found or arguments count does not match requirements.
-        """
-        subpattern_name = ctx.NAME().getText()
-        if _is_debug_enabled():
-            logger.debug(f"Calling subpattern {subpattern_name}")
-        subpattern = self.catalog.get(subpattern_name)
-        if subpattern is None:
-            raise ValueError(f"SubPattern {subpattern_name} is not defined. Available subpatterns: {list(self.catalog.keys())}")
-
-        args_names = self._extract_subpattern_args(ctx)
-
-        if hasattr(ctx, "block") and ctx.block() is not None:
-            body = ctx.block()
-        elif hasattr(ctx.parentCtx, "block") and ctx.parentCtx.block() is not None:
-            body = ctx.parentCtx.block()
-        else:
-            body = None
-
-        ast_ctx = ctx.parentCtx
-        while "wildcard" in ast_ctx.__class__.__name__:
-            ast_ctx = ast_ctx.parentCtx
-        call_id = self._next_call_id()
-        context = SubPatternCallContext(ast_ctx, body=body, args=args_names, call_id=call_id)
-
-        from ...language_processors.python_processor import PythonProcessor
-        transformations = self.catalog.get_or_compile(subpattern_name, context, PythonProcessor())
-        self.dict_pda.update(transformations)
-        n_args_req = sum(1 for key in subpattern.args if subpattern.args[key] is None)
-        if len(args_names) < n_args_req:
-            logger.error(f"Subpattern {subpattern_name} requires at least {n_args_req} arguments, but got {len(args_names)}")
-            raise ValueError(f"Subpattern {subpattern_name} requires at least {n_args_req} arguments, but got {len(args_names)}")
-
-        self.current_state = subpattern.generate_pda(
-            self.pda, args_names, self.current_state, context_type=type(ast_ctx), call_id=call_id
+    def _extract_subpattern_args(arena: TreeArena, call_id: NodeId) -> list[str]:
+        args: list[str] = []
+        args_id = next(
+            (
+                cid
+                for cid in arena.nodes[call_id].children
+                if arena.nodes[cid].kind == "subpattern_args"
+            ),
+            None,
         )
-        return self._add_up_transition(ctx)
+        if args_id is not None:
+            for arg_id in arena.nodes[args_id].children:
+                if arena.nodes[arg_id].kind == "subpattern_arg" and arena.nodes[arg_id].children:
+                    first_id = arena.nodes[arg_id].children[0]
+                    raw = arena.text(first_id).strip()
+                    cleaned = raw[1:].strip() if raw.startswith("?") else raw
+                    args.append(cleaned)
+        return args
+
+    def visit_call_wildcard(self, arena: TreeArena, node_id: NodeId) -> int:
+        from ...language_processors.python_processor import PythonProcessor
+        from ...subpattern.SubPattern import SubPatternCallContext
+
+        node = arena.nodes[node_id]
+        name_id = next(
+            (cid for cid in node.children if arena.nodes[cid].field_name == "name"),
+            None,
+        )
+        if name_id is None:
+            raise ValueError("Missing subpattern name in call_wildcard")
+        name = arena.text(name_id).strip()
+
+        if self.catalog is None or name not in self.catalog:
+            available = list(self.catalog.names()) if self.catalog is not None else []
+            raise ValueError(
+                f"Calling {name} subpattern, but was not loaded. Available subpatterns: {available}"
+            )
+        subpattern = self.catalog.get(name)
+        assert subpattern is not None
+
+        args_names = self._extract_subpattern_args(arena, node_id)
+        body_stmts: list[TreeArena] | None = None
+        if node.kind == "compound_call_wildcard":
+            block_id = next(
+                (cid for cid in node.children if arena.nodes[cid].kind == "block"),
+                None,
+            )
+            if block_id is None:
+                raise ValueError("Missing block body in compound_call_wildcard")
+            body_stmts = [
+                arena.extract_subtree_arena(cid)
+                for cid in arena.nodes[block_id].children
+                if not arena.nodes[cid].is_block_end
+            ]
+
+        is_statement_site = self.root_is_statement if node_id == arena.root else arena.is_stmt(node_id)
+        parent_id = arena.parent(node_id)
+        parent_kind = (
+            arena.nodes[parent_id].kind
+            if parent_id is not None
+            else ("stmt" if self.root_is_statement else "expr")
+        )
+        is_parameter_site = parent_kind == "parameters"
+        ast_ctx_kind = "stmt" if is_statement_site else parent_kind
+
+        call_id = self.next_call_id()
+        context = SubPatternCallContext(
+            ast_ctx_kind=ast_ctx_kind,
+            is_statement_site=is_statement_site,
+            is_parameter_site=is_parameter_site,
+            body_stmts=body_stmts,
+            args=args_names,
+            call_id=call_id,
+        )
+
+        processor = PythonProcessor(prune_type_annotations=self.prune_type_annotations)
+        transformations = self.catalog.get_or_compile(name, context, processor)
+        self.dict_pda.update(transformations)
+
+        new_state = subpattern.generate_pda_call(
+            self.pda,
+            args_names,
+            self.current_state,
+            context_type=ast_ctx_kind,
+            call_id=call_id,
+        )
+        self.current_state = new_state
+
+        if is_statement_site:
+            self.restrict_stmt = True
+            return self.current_state
+        return self.add_up_transition(None)
+
+
+__all__ = ["PYTHON_COMPOUND_SPEC", "PYTHON_GRAMMAR", "Python_to_PDA"]

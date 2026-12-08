@@ -1,160 +1,223 @@
-"""Parser and editor support helpers for subpattern definitions."""
+"""Subpattern definition parser for `.myt` files using `tree-sitter-pyttern` and `TreeArena`."""
+
 from __future__ import annotations
 
-import io
-import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
-from antlr4 import CommonTokenStream, InputStream
-from antlr4.tree.Tree import ParseTree
-from loguru import logger
-
-from .SubPattern import BaseSubPattern
-from .subpattern_visitor import SubPattern_Visitor
-from ..antlr.python import Python3Parser
-from ..antlr.python.Python3Lexer import Python3Lexer
 from ..language_processors.languages import Languages
-from ..pyttern_error_listener import Python3ErrorListener
-from ..pytternfsm.python.tree_pruner import TreePruner
+from ..treesitter.tree_arena import NodeId, TreeArena
+from .SubPattern import (
+    AndSubPattern,
+    BaseSubPattern,
+    NotSubPattern,
+    OrSubPattern,
+    SubPatternArg,
+    SubPatternKind,
+)
 
 if TYPE_CHECKING:
     from .catalog import SubPatternCatalog
 
-_subpattern_file_cache: dict[tuple[str, float, Languages, bool], list[BaseSubPattern]] = {}
-
-
-def string_to_subpattern_tree(subpattern_string: str) -> ParseTree:
-    """Parse a raw subpattern string into a pruned ANTLR ParseTree.
-
-    Args:
-        subpattern_string: Raw subpattern code snippet.
-
-    Returns:
-        ParseTree: Pruned ANTLR ParseTree root.
-    """
-    logger.info("Generating subpattern tree")
-    stream = InputStream(subpattern_string)
-    lexer = Python3Lexer(stream)
-    stream = CommonTokenStream(lexer)
-    py_parser = Python3Parser(stream)
-
-    error = io.StringIO()
-
-    py_parser.removeErrorListeners()
-    error_listener = Python3ErrorListener(error)
-    py_parser.addErrorListener(error_listener)
-
-    tree = py_parser.subpattern_input()
-    pruned_tree: ParseTree = TreePruner().visit(tree)
-
-    return pruned_tree
-
 
 def parse_subpattern_from_string(
     code: str,
-    language: Languages,
+    language: Languages = Languages.PYTHON,
     override: bool = True,
     catalog: SubPatternCatalog | None = None,
 ) -> list[BaseSubPattern]:
-    """Parse subpattern definitions from a source string.
+    """Parse all subpattern definitions from a `.myt` source string."""
+    if language != Languages.PYTHON:
+        raise NotImplementedError("Subpatterns are only supported for Python.")
+    normalized = code.strip() + "\n"
+    arena = TreeArena.parse_for_language(normalized, Languages.PYTHON)
+    defs: list[BaseSubPattern] = []
 
-    Args:
-        code: String containing subpattern definitions.
-        language: Target programming language enum.
-        override: Whether to override existing registered subpatterns.
-        catalog: Optional catalog to register parsed subpatterns into.
-
-    Returns:
-        list[BaseSubPattern]: List of parsed SubPattern objects.
-    """
-    logger.trace("Parsing subpattern from string")
-
-    subpattern_tree = string_to_subpattern_tree(code)
-    subpatterns: list[BaseSubPattern] = SubPattern_Visitor(override=override).visit(subpattern_tree)
-
-    if catalog is not None:
-        for subpattern in subpatterns:
-            catalog.register(subpattern, override=override)
-
-    return subpatterns
+    for child_id in arena.nodes[arena.root].children:
+        if arena.nodes[child_id].kind == "subpattern_statements":
+            subp = _extract_subpattern(arena, child_id)
+            if catalog is not None:
+                catalog.register(subp, override=override)
+            defs.append(subp)
+    return defs
 
 
 def parse_subpattern_from_file(
     file: str | Path,
-    language: Languages,
+    language: Languages = Languages.PYTHON,
     override: bool = True,
     catalog: SubPatternCatalog | None = None,
 ) -> list[BaseSubPattern]:
-    """Parse subpatterns from a file on disk.
-
-    Args:
-        file: Path to the file containing subpattern definitions.
-        language: Target programming language enum.
-        override: Whether to override existing subpatterns with identical names.
-        catalog: Optional catalog to register parsed subpatterns into.
-
-    Returns:
-        list[BaseSubPattern]: List of parsed subpattern objects.
-
-    Raises:
-        ValueError: If the file format is invalid or no subpattern is found.
-    """
-    logger.debug(f"Parsing subpattern from file: {file}")
-    file_path = str(file)
-    try:
-        mtime = os.path.getmtime(file_path)
-    except OSError:
-        mtime = 0.0
-    cache_key = (os.path.abspath(file_path), mtime, language, override)
-    if cache_key in _subpattern_file_cache:
-        subpatterns = _subpattern_file_cache[cache_key]
-        if catalog is not None:
-            for sp in subpatterns:
-                catalog.register(sp, override=override)
-        return subpatterns
-
-    with open(file, "r", encoding="UTF-8") as f:
-        code = f.read()
-        res = parse_subpattern_from_string(code, language, override, catalog=catalog)
-        _subpattern_file_cache[cache_key] = res
-        return res
+    """Parse all subpattern definitions from a `.myt` file."""
+    content = Path(file).read_text(encoding="utf-8")
+    return parse_subpattern_from_string(
+        content, language=language, override=override, catalog=catalog
+    )
 
 
-def parse_diagnostics(code: str) -> list[dict[str, Any]]:
-    """Parse subpattern code and return syntax error diagnostic items for editors.
+def _extract_subpattern(arena: TreeArena, stmts_id: NodeId) -> BaseSubPattern:
+    stmts_node = arena.nodes[stmts_id]
+    def_id = next(
+        (cid for cid in stmts_node.children if arena.nodes[cid].kind == "subpattern_definition"),
+        None,
+    )
+    if def_id is None:
+        raise ValueError("Missing subpattern_definition inside subpattern_statements")
 
-    Args:
-        code: Subpattern source code string.
+    name, kind, args, body_var = _extract_header(arena, def_id)
 
-    Returns:
-        list[dict[str, Any]]: List of diagnostic dictionaries with range, message, and severity.
-    """
-    from ..editor_support import run_diagnostics
+    transformations: dict[str, TreeArena] = {}
+    for cid in stmts_node.children:
+        if arena.nodes[cid].kind == "transformation":
+            t_name, stmt_arena = _extract_transformation(arena, cid)
+            transformations[t_name] = stmt_arena
 
-    return run_diagnostics(code, entry_rule="subpattern_input")
+    code = arena.text(stmts_id).strip()
+    cls_map: dict[SubPatternKind, type[BaseSubPattern]] = {
+        SubPatternKind.AND: AndSubPattern,
+        SubPatternKind.OR: OrSubPattern,
+        SubPatternKind.NOT: NotSubPattern,
+    }
+    cls = cls_map[kind]
+    return cls(
+        name=name,
+        args=args,
+        transformations=transformations,
+        code=code,
+        body_var=body_var,
+        kind=kind,
+    )
 
 
-def get_completions(code: str, line: int, character: int) -> list[dict[str, Any]]:
-    """Return auto-completion suggestions at the given document position.
+def _extract_header(
+    arena: TreeArena, def_id: NodeId
+) -> tuple[str, SubPatternKind, list[SubPatternArg], str | None]:
+    inner_id = next(
+        (cid for cid in arena.nodes[def_id].children if arena.nodes[cid].is_named),
+        None,
+    )
+    if inner_id is None:
+        raise ValueError("Empty subpattern_definition")
 
-    Args:
-        code: Subpattern source code string.
-        line: 0-indexed line number in the document.
-        character: 0-indexed column offset on the line.
+    inner = arena.nodes[inner_id]
+    if inner.kind == "compound_subpattern":
+        simple_id = next(
+            (cid for cid in inner.children if arena.nodes[cid].kind == "simple_subpattern"),
+            None,
+        )
+        if simple_id is None:
+            raise ValueError("Missing simple_subpattern inside compound_subpattern")
+        name, kind, args = _extract_simple_header(arena, simple_id)
 
-    Returns:
-        list[dict[str, Any]]: List of LSP-style completion item dictionaries.
-    """
-    from ..editor_support import get_editor_completions
+        body_id = next(
+            (cid for cid in inner.children if arena.nodes[cid].kind == "block"),
+            None,
+        )
+        if body_id is None:
+            raise ValueError("Missing body wildcard after ':' in compound_subpattern")
+        body_text = arena.text(body_id).strip()
+        body_var = body_text[1:].strip() if body_text.startswith("?") else body_text
+        return (name, kind, args, body_var)
 
-    return get_editor_completions(code, line, character, mode="subpattern")
+    if inner.kind == "simple_subpattern":
+        name, kind, args = _extract_simple_header(arena, inner_id)
+        return (name, kind, args, None)
+
+    raise ValueError(f"Unexpected subpattern header node '{inner.kind}'")
+
+
+def _extract_simple_header(
+    arena: TreeArena, simple_id: NodeId
+) -> tuple[str, SubPatternKind, list[SubPatternArg]]:
+    simple = arena.nodes[simple_id]
+    type_id = next(
+        (cid for cid in simple.children if arena.nodes[cid].kind == "subpattern_type"),
+        None,
+    )
+    if type_id is None:
+        raise ValueError("Missing subpattern_type")
+    op_str = arena.text(type_id).strip()
+    if op_str == "&":
+        kind = SubPatternKind.AND
+    elif op_str == "|":
+        kind = SubPatternKind.OR
+    elif op_str == "!":
+        kind = SubPatternKind.NOT
+    else:
+        raise ValueError(f"Unknown subpattern operator: {op_str}")
+
+    name_id = next(
+        (cid for cid in simple.children if arena.nodes[cid].field_name == "name"),
+        None,
+    )
+    if name_id is None:
+        raise ValueError("Missing subpattern name")
+    name = arena.text(name_id).strip()
+
+    args: list[SubPatternArg] = []
+    args_id = next(
+        (cid for cid in simple.children if arena.nodes[cid].kind == "subpattern_args"),
+        None,
+    )
+    if args_id is not None:
+        for arg_id in arena.nodes[args_id].children:
+            if arena.nodes[arg_id].kind == "subpattern_arg":
+                args.append(_extract_arg(arena, arg_id))
+    return (name, kind, args)
+
+
+def _extract_arg(arena: TreeArena, arg_id: NodeId) -> SubPatternArg:
+    arg = arena.nodes[arg_id]
+    param_id = next(
+        (cid for cid in arg.children if arena.nodes[cid].is_named),
+        None,
+    )
+    if param_id is None:
+        raise ValueError("Empty subpattern_arg")
+    raw = arena.text(param_id).strip()
+    name = raw[1:].strip() if raw.startswith("?") else raw
+    has_default = any(
+        not arena.nodes[cid].is_named and arena.text(cid).strip() == "=" for cid in arg.children
+    )
+    return SubPatternArg(name=name, has_default=has_default)
+
+
+def _extract_transformation(arena: TreeArena, trans_id: NodeId) -> tuple[str, TreeArena]:
+    trans = arena.nodes[trans_id]
+    name_id = next(
+        (cid for cid in trans.children if arena.nodes[cid].field_name == "name"),
+        None,
+    )
+    if name_id is None:
+        raise ValueError("Missing transformation name")
+    name = arena.text(name_id).strip()
+
+    stmt_id = next(
+        (cid for cid in trans.children if cid != name_id and arena.nodes[cid].is_named),
+        None,
+    )
+    if stmt_id is None:
+        raise ValueError(f"Missing statement body in transformation '{name}'")
+    return (name, arena.extract_subtree_arena(stmt_id))
 
 
 __all__ = [
-    "string_to_subpattern_tree",
-    "parse_subpattern_from_string",
-    "parse_subpattern_from_file",
-    "parse_diagnostics",
     "get_completions",
+    "parse_diagnostics",
+    "parse_subpattern_from_file",
+    "parse_subpattern_from_string",
 ]
+
+
+def parse_diagnostics(code: str) -> list[dict[str, object]]:
+    """Run Tree-sitter syntax diagnostics for subpattern code."""
+    from ..editor_support import run_diagnostics
+
+    return run_diagnostics(code, entry_rule="subpattern_input", language=Languages.PYTHON)
+
+
+def get_completions(code: str, line: int, character: int) -> list[dict[str, str]]:
+    """Return auto-completion items for subpattern definitions."""
+    from ..editor_support import get_editor_completions
+
+    return get_editor_completions(code, line, character, mode="subpattern")

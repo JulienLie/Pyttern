@@ -1,31 +1,29 @@
-from .SubPattern import (
-    BaseSubPattern,
-    AndSubPattern,
-    OrSubPattern,
-    NotSubPattern,
-    SubPatternCallContext,
-    loaded_subpatterns,
-)
+"""Subpattern definitions, catalog, and Tree-sitter parser."""
+
 from .catalog import SubPatternCatalog
+from .SubPattern import (
+    AndSubPattern,
+    BaseSubPattern,
+    NotSubPattern,
+    OrSubPattern,
+    SubPatternArg,
+    SubPatternCallContext,
+    SubPatternKind,
+)
 from .subpattern_parser import (
     parse_subpattern_from_file,
     parse_subpattern_from_string,
-    parse_diagnostics,
-    get_completions,
 )
-from .subpattern_visitor import SubPattern_Visitor
 
 __all__ = [
-    "BaseSubPattern",
     "AndSubPattern",
-    "OrSubPattern",
+    "BaseSubPattern",
     "NotSubPattern",
+    "OrSubPattern",
+    "SubPatternArg",
     "SubPatternCallContext",
     "SubPatternCatalog",
-    "loaded_subpatterns",
+    "SubPatternKind",
     "parse_subpattern_from_file",
     "parse_subpattern_from_string",
-    "parse_diagnostics",
-    "get_completions",
-    "SubPattern_Visitor",
 ]

@@ -4,21 +4,21 @@ import json
 from functools import wraps
 from typing import Any, Callable
 
-from antlr4 import ParseTreeVisitor
 from cachelib import FileSystemCache
 from flasgger import Swagger
 from flask import Flask, request, session, flash, get_flashed_messages, send_from_directory, Response
 from flask_session import Session
 from loguru import logger
 
-from ...Pyttern_listener import Pyttern_listener
+from ...editor_support import run_diagnostics
 from ...language_processors import Languages, get_processor, determine_language, determine_language_from_code
-from ...subpattern.SubPattern import loaded_subpatterns
 from ...subpattern.subpattern_parser import parse_subpattern_from_string
 from ...pattern import PatternCompiler
-from ...pyttern_error_listener import PytternSyntaxException
 from ...simulator.Matcher import Matcher
 from ...simulator.pda.PDA import PDAEncoder
+from ...treesitter.tree_arena import TreeArena
+
+loaded_subpatterns: dict[str, Any] = {}
 
 app = Flask(__name__, static_folder='dist', static_url_path='')
 app.secret_key = b'a78b11744f599a29207910d3b55eded2dd22cbf9c1dc6c007586b68ff649ac6f'
@@ -40,81 +40,13 @@ swagger = Swagger(app, template_file='swagger_template.yml')
 """ Helper classes and methods """
 
 
-class PtToJson(ParseTreeVisitor):
-    """ANTLR parse tree visitor that serializes an AST into a JSON-compatible dictionary."""
+class PtToJson:
+    """TreeArena serializer into the OpenAPI ParseTree JSON dictionary."""
 
-    def visitChildren(self, node: Any) -> dict[str, Any] | list[Any]:
-        """Visit child nodes and construct a node metadata dictionary.
-
-        Args:
-            node: Parse tree context node.
-
-        Returns:
-            dict[str, Any] | list[Any]: Serialized node structure with name, children, coordinates, and ID.
-        """
-        elem: dict[str, Any] = {"name": node.__class__.__name__, "children": [], "id": hash(node)}
-        if hasattr(node, "start") and node.start is not None:
-            elem["start"] = (node.start.line, node.start.column)
-        if hasattr(node, "stop") and node.stop is not None:
-            elem["end"] = (node.stop.line, node.stop.column)
-        result = self.defaultResult()
-        n = node.getChildCount()
-        for i in range(n):
-            if not self.shouldVisitNextChild(node, result):
-                return result
-
-            c = node.getChild(i)
-            childResult = c.accept(self)
-            result = self.aggregateResult(result, childResult)
-        elem["children"] = result
-        return elem
-
-    def visitTerminal(self, node: Any) -> dict[str, Any]:
-        """Serialize a terminal token leaf node.
-
-        Args:
-            node: Terminal AST leaf node.
-
-        Returns:
-            dict[str, Any]: Leaf node dictionary containing symbol text and hash ID.
-        """
-        return {
-            "name": node.__class__.__name__,
-            "symbol": node.symbol.text,
-            "children": [],
-            'id': hash(node)
-        }
-
-    def visitErrorNode(self, node: Any) -> dict[str, Any]:
-        """Serialize an ANTLR parse error node.
-
-        Args:
-            node: Error node.
-
-        Returns:
-            dict[str, Any]: Error node dictionary representation.
-        """
-        return {"name": node.__class__.__name__, "children": [], "id": hash(node)}
-
-    def defaultResult(self) -> list[Any]:
-        """Return the default empty list accumulator.
-
-        Returns:
-            list[Any]: Empty list.
-        """
-        return []
-
-    def aggregateResult(self, aggregate: list[Any], nextResult: Any) -> list[Any]:
-        """Aggregate visited child results into a list.
-
-        Args:
-            aggregate: Accumulator list.
-            nextResult: Child visitor result.
-
-        Returns:
-            list[Any]: Appended results list.
-        """
-        return aggregate + [nextResult]
+    def visit(self, node: Any) -> dict[str, Any]:
+        if isinstance(node, TreeArena):
+            return node.to_json_dict()
+        return {"name": str(node), "children": [], "id": 0}
 
 
 def file_check() -> Callable[[Callable[..., Any]], Callable[..., Any]]:
@@ -166,63 +98,6 @@ def get_matcher(pattern_code: str, code: str, lang: str | Languages | None = Non
     code_tree = current_language_processor.generate_tree_from_code(code)
 
     return Matcher(pyttern_fsm, code_tree)
-
-
-class JsonListener(Pyttern_listener):
-    """Simulation listener that records step-by-step state and binding snapshots for UI playback."""
-
-    def __init__(self) -> None:
-        """Initialize the listener with an empty trace container."""
-        self.data: list[dict[str, Any]] = []
-
-    def step(
-        self,
-        _: Any,
-        fsm: Any,
-        ast: Any,
-        stack: Any,
-        variables: Any,
-        matches: Any,
-    ) -> None:
-        """Capture a state snapshot at the current simulation step.
-
-        Args:
-            _: Unused simulator instance.
-            fsm: Current PDA state.
-            ast: Current AST node.
-            stack: Current stack symbols.
-            variables: Variable bindings environment.
-            matches: Matched node pairs.
-        """
-        state_info = (str(fsm), hash(ast))
-        pos: tuple[int, int] | tuple[()] = ()
-        if hasattr(ast, "start") and hasattr(ast, "stop"):
-            pos = (ast.start.start, ast.stop.stop)
-        if hasattr(ast, "symbol"):
-            pos = (ast.symbol.start, ast.symbol.stop)
-
-        current_matchings = [(str(fsm), hash(ast)) for fsm, ast in matches]
-        logger.debug(variables)
-        var_strs = [f"{var}: {PtToJson().visit(variables[var])}" for var in variables if variables[var] is not None]
-        logger.debug(var_strs)
-        logger.debug(stack)
-        self.data.append({
-            "state": state_info,
-            "matches": current_matchings,
-            "match": False,
-            "variables": var_strs,
-            "stack": stack,
-            "code_pos": pos
-        })
-
-    def on_match(self, _: Any, __: Any) -> None:
-        """Mark the most recent state record as an accepted match.
-
-        Args:
-            _: Unused matcher instance.
-            __: Unused match record.
-        """
-        self.data[-1]["match"] = True
 
 
 def try_processors(code: str) -> str:
@@ -300,9 +175,19 @@ def validate() -> str:
     try:
         current_language_processor = get_processor(pattern_lang)
         current_language_processor.generate_tree_from_code(pattern_code)
-    except PytternSyntaxException as e:
-        return json.dumps({"status": "error",
-            "message": {"line": e.line, "column": e.column, "symbol": e.symbol, "msg": e.msg}})
+    except SyntaxError as e:
+        lang_enum = Languages.JAVA if str(pattern_lang).lower() == "java" else Languages.PYTHON
+        diags = run_diagnostics(pattern_code, language=lang_enum)
+        first = diags[0] if diags else {"line": 1, "column": 0, "message": str(e)}
+        return json.dumps({
+            "status": "error",
+            "message": {
+                "line": first["line"],
+                "column": first["column"],
+                "symbol": "",
+                "msg": first["message"],
+            },
+        })
     except Exception as e:
         return json.dumps({"status": "error", "message": f"{e}"})
     return json.dumps({"status": "ok"})
@@ -498,20 +383,15 @@ def match() -> str:
         lang = determine_language_from_code(code)
 
     matcher = get_matcher(pattern, code, lang)
-    json_listener = JsonListener()
-    matcher.add_listener(json_listener)
-    matcher.start()
-    first_state = matcher.configurations[-1]
-    fsm, ast, _, _, _ = first_state
-    first_state_info = (str(fsm), hash(ast))
-    while len(matcher.configurations) > 0:
-        matcher.step()
-    logger.debug(f"Number of steps: {matcher.n_step}")
-    session["data"] = json_listener.data
-    match_states = [i for i, data in enumerate(json_listener.data) if data["match"]]
+    _, first_state_info, trace_data, n_steps = Matcher.match_with_trace(
+        matcher.pda, matcher.tree, catalog=matcher.catalog
+    )
+    logger.debug(f"Number of steps: {n_steps}")
+    session["data"] = trace_data
+    match_states = [i for i, d in enumerate(trace_data) if d["match"]]
     logger.debug(f"Matching states: {match_states}")
     return json.dumps(
-        {"status": "ok", "n_steps": matcher.n_step, "state": first_state_info, "match_states": match_states})
+        {"status": "ok", "n_steps": n_steps, "state": first_state_info, "match_states": match_states})
 
 
 @app.route("/api/batch_match", methods=['POST'])
@@ -701,10 +581,18 @@ def batch_validate() -> str | Response:
                   "status": "ok",
                   "message": None
                 }
-            except PytternSyntaxException as e:
+            except SyntaxError as e:
+                lang_enum = Languages.JAVA if str(lang).lower() == "java" else Languages.PYTHON
+                diags = run_diagnostics(item["code"], language=lang_enum)
+                first = diags[0] if diags else {"line": 1, "column": 0, "message": str(e)}
                 res[filename] = {
                   "status": "error",
-                  "message": {"line": e.line, "column": e.column, "symbol": e.symbol, "msg": e.msg}
+                  "message": {
+                      "line": first["line"],
+                      "column": first["column"],
+                      "symbol": "",
+                      "msg": first["message"],
+                  },
                 }
     except ValueError as e:
         return Response(f"Error: {e}", status=400)

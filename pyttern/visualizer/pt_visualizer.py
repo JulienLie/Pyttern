@@ -1,26 +1,11 @@
-"""Graphviz-based visualizer for ANTLR Parse Trees."""
+"""Graphviz-based visualizer for TreeArena Parse Trees."""
 from __future__ import annotations
 
 from typing import Any
 
-from antlr4.tree.Tree import ErrorNode, TerminalNode
 import graphviz
 
-try:
-    from ..antlr.python import Python3Parser
-except ImportError:
-    try:
-        from pyttern.antlr.python import Python3Parser
-    except ImportError:
-        Python3Parser = None  # type: ignore[assignment, misc]
-
-try:
-    from ..subpattern.SubPattern import loaded_subpatterns
-except ImportError:
-    try:
-        from pyttern.subpattern.SubPattern import loaded_subpatterns
-    except ImportError:
-        loaded_subpatterns = {}
+from ..treesitter.tree_arena import TreeArena
 
 
 def parse_intervals(intervals_input: Any) -> list[tuple[int, int]] | None:
@@ -161,34 +146,15 @@ def flatten_tree_dict(d: Any, current_prefix: str = "") -> dict[str, Any]:
 
 
 def find_subpattern_calls(node: Any) -> list[str]:
-    """Recursively discover all subpattern call identifiers in an ANTLR parse tree.
-
-    Args:
-        node: Parse tree node to inspect.
-
-    Returns:
-        list[str]: List of referenced subpattern names.
-    """
+    """Recursively discover all subpattern call identifiers in a `TreeArena`."""
     calls: list[str] = []
-    if node is None:
+    if isinstance(node, TreeArena):
+        for nd in node.nodes:
+            if nd.kind in ("call_wildcard", "compound_call_wildcard"):
+                for cid in nd.children:
+                    if node.nodes[cid].field_name == "name":
+                        calls.append(node.nodes[cid].text.strip())
         return calls
-
-    is_sub_call = False
-    if getattr(node, '__class__', None) and node.__class__.__name__ == 'Subpattern_callContext':
-        is_sub_call = True
-    elif Python3Parser is not None and isinstance(node, getattr(Python3Parser, 'Subpattern_callContext', ())):
-        is_sub_call = True
-
-    if is_sub_call:
-        if hasattr(node, 'NAME') and callable(node.NAME):
-            name_node = node.NAME()
-            if name_node is not None:
-                calls.append(name_node.getText())
-
-    if hasattr(node, "children") and isinstance(node.children, (list, tuple)):
-        for child in node.children:
-            calls.extend(find_subpattern_calls(child))
-
     return calls
 
 
@@ -217,7 +183,7 @@ def collect_subpattern_trees(root_tree: Any, existing_keys: set | None = None, c
             continue
         visited_subpatterns.add(sub_name)
 
-        sub = catalog.get(sub_name) if catalog is not None else loaded_subpatterns.get(sub_name)
+        sub = catalog.get(sub_name) if catalog is not None else None
         if sub is None or not hasattr(sub, 'transformations'):
             continue
 
@@ -355,6 +321,9 @@ def _render_single_tree_to_graph(
     Returns:
         str | None: Root node identifier in the rendered graph.
     """
+    if isinstance(tree, TreeArena):
+        tree = tree.node_ref(tree.root)
+
     # First Pass: Assign DFS IDs and identify nodes
     node_info = {}
     dfs_order: list[Any] = []
@@ -393,13 +362,17 @@ def _render_single_tree_to_graph(
                 results.extend(get_visible_descendants(child))
         return results
 
+    def _node_uid(node: Any) -> str:
+        h = hash(node.arena) if hasattr(node, "arena") and node.node_id == node.arena.root else hash(node)
+        return str(h) if tree_name == "__main__" else f"{tree_name}_{h}"
+
     # Second Pass: Add nodes and edges
     def second_pass(node: Any) -> str | None:
         node_id = node_info[node]["dfs_id"]
         if not is_in_intervals(node_id, current_intervals):
             return None
 
-        unique_id = str(hash(node)) if tree_name == "__main__" else f"{tree_name}_{hash(node)}"
+        unique_id = _node_uid(node)
 
         # Determine Color
         h_color = None
@@ -419,13 +392,12 @@ def _render_single_tree_to_graph(
         }
 
         content = ""
-        if isinstance(node, TerminalNode):
-            content = getattr(getattr(node, 'symbol', None), 'text', str(node))
-            attr['shape'] = 'ellipse'
-        elif isinstance(node, ErrorNode):
-            content = f"Error: {node.getText()}"
-            attr['shape'] = 'ellipse'
-            attr['fillcolor'] = 'red'
+        if hasattr(node, "data") and hasattr(node, "kind"):
+            if not node.data.children:
+                content = node.text
+                attr['shape'] = 'ellipse'
+            else:
+                content = f"<{node.kind}>"
         else:
             name = node.__class__.__name__.replace("Context", "")
             content = f"<{name}>"

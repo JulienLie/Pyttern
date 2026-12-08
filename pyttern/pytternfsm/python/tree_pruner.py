@@ -1,152 +1,97 @@
-"""Python AST tree pruning visitor for simplifying ANTLR trees."""
+"""Python CST tree pruner for `tree-sitter-pyttern` TreeArenas."""
+
 from __future__ import annotations
 
-from typing import Any
-
-from antlr4 import ParseTreeListener, ParseTreeVisitor, RuleContext, TerminalNode
-from loguru import logger
-
-from ..generic_to_pda import Generic_to_PDA
-from ...antlr.python import Python3Parser, Python3ParserVisitor
 from ..generic_tree_pruner import GenericTreePruner
+from ...treesitter.tree_arena import NodeId, TreeArena
+
+_WILDCARD_KINDS: frozenset[str] = frozenset(
+    {
+        "simple_wildcard",
+        "multiple_wildcard",
+        "number_wildcard",
+        "var_wildcard",
+        "contains_wildcard",
+        "call_wildcard",
+    }
+)
 
 
-class BlockEndContext(RuleContext):
-    """Synthetic marker node appended to indicate the end of a block scope."""
+class TreePruner(GenericTreePruner):
+    """Prunes `tree-sitter-pyttern` CSTs into canonical form for pattern compilation and matching."""
 
-    def __init__(self, parent: RuleContext | None = None, invokingStateNumber: int | None = None) -> None:
-        """Initialize the synthetic block end context.
+    @staticmethod
+    def is_unwrappable_wildcard(kind: str) -> bool:
+        return kind in _WILDCARD_KINDS
 
-        Args:
-            parent: Parent AST rule context.
-            invokingStateNumber: Optional parser state number.
-        """
-        super().__init__(parent, invokingStateNumber)
-        self.children: list[Any] = []
+    @classmethod
+    def prune(cls, arena: TreeArena) -> TreeArena:
+        """Apply tree pruning and attach synthetic `BlockEnd` / `<EOF>` markers in place."""
+        cls._prune_node(arena, arena.root)
+        arena.recompute_sibling_indices(arena.root)
+        return arena
 
-    def enterRule(self, listener: ParseTreeListener) -> None:
-        """Notify listener on entering the block end rule.
+    def visit(self, arena: TreeArena) -> TreeArena:
+        """Compatibility wrapper calling `prune(arena)`."""
+        return self.prune(arena)
 
-        Args:
-            listener: Active parse tree listener.
-        """
-        if hasattr(listener, "enterBlockEnd"):
-            getattr(listener, "enterBlockEnd")(self)
-        elif hasattr(listener, "enterBlock"):
-            getattr(listener, "enterBlock")(self)
+    @classmethod
+    def _prune_node(cls, arena: TreeArena, node_id: NodeId) -> None:
+        nodes = arena.nodes
+        for cid in list(nodes[node_id].children):
+            cls._prune_node(arena, cid)
 
-    def exitRule(self, listener: ParseTreeListener) -> None:
-        """Notify listener on exiting the block end rule.
+        node = nodes[node_id]
+        kind = node.kind
+        if kind == "contains_wildcard":
+            inner = [cid for cid in node.children if nodes[cid].is_named]
+            if inner:
+                node.children = inner
+        elif kind == "block":
+            kids = node.children
+            has_block_end = bool(kids) and nodes[kids[-1]].is_block_end
+            sole_multiple = len(kids) == 1 and cls._contains_sole_multiple_wildcard(arena, kids[0])
+            if not has_block_end and not sole_multiple:
+                block_end = arena.alloc_synthetic("BlockEnd", "BlockEnd", is_block_end=True)
+                nodes[block_end].parent = node_id
+                node.children.append(block_end)
+        elif kind == "module":
+            kids = node.children
+            has_eof = bool(kids) and nodes[kids[-1]].kind == "<EOF>"
+            if not has_eof:
+                eof = arena.alloc_synthetic("<EOF>", "<EOF>", is_block_end=False)
+                nodes[eof].parent = node_id
+                node.children.append(eof)
+        elif kind == "class_definition":
+            node.children = [
+                cid
+                for cid in node.children
+                if not (nodes[cid].kind == "argument_list" and not nodes[cid].children)
+            ]
+        elif kind in ("identifier", "pattern", "expression_statement"):
+            cls._unwrap_if_single_wildcard(arena, node_id)
 
-        Args:
-            listener: Active parse tree listener.
-        """
-        if hasattr(listener, "exitBlockEnd"):
-            getattr(listener, "exitBlockEnd")(self)
-        elif hasattr(listener, "exitBlock"):
-            getattr(listener, "exitBlock")(self)
+    @staticmethod
+    def _contains_sole_multiple_wildcard(arena: TreeArena, node_id: NodeId) -> bool:
+        nodes = arena.nodes
+        curr = node_id
+        while True:
+            if nodes[curr].kind == "multiple_wildcard":
+                return True
+            kids = nodes[curr].children
+            if len(kids) != 1:
+                return False
+            curr = kids[0]
 
-    def accept(self, visitor: ParseTreeVisitor) -> Any:
-        """Dispatch visit to visitor if supported, or default to child visits.
-
-        Args:
-            visitor: Active parse tree visitor.
-
-        Returns:
-            Any: Result of the visit invocation.
-        """
-        logger.debug(f"Accepting {self} in {visitor}")
-        if hasattr(visitor, "visitBlockEnd"):
-            logger.debug(f"{visitor} has visitBlockEnd")
-            return getattr(visitor, "visitBlockEnd")(self)
-        else:
-            logger.debug(f"{visitor} does not have visitBlockEnd")
-            return visitor.visitChildren(self)
-
-
-class TreePruner(GenericTreePruner, Python3ParserVisitor):
-    """Python-specific AST pruner that retains essential grammar constructs."""
-
-    def __init__(self) -> None:
-        """Initialize Python tree pruning rules with preserved node types and pruned tokens."""
-        TO_KEEP = (
-            TerminalNode,
-            Python3Parser.NameContext,
-            Python3Parser.Expr_wildcardContext,
-            Python3Parser.ExprContext,
-        )
-        TO_REMOVE = "():,."
-        super().__init__(TO_KEEP, TO_REMOVE)
-
-    def visitBlock(self, ctx: Python3Parser.BlockContext) -> Python3Parser.BlockContext:
-        """Visit block node and append BlockEndContext marker when appropriate.
-
-        Args:
-            ctx: Python block rule context.
-
-        Returns:
-            Python3Parser.BlockContext: Block node with synthetic end marker attached if needed.
-        """
-        ctx = self.visitChildren(ctx)
-
-        put = True
-        if len(ctx.children) == 1:
-            child = ctx.getChild(0)
-            if Generic_to_PDA.lookahead(child, (Python3Parser.Double_wildcardContext)):
-                put = False
-
-        if put:
-            end_node = BlockEndContext(parent=ctx)
-            ctx.children.append(end_node)
-
-        return ctx
-
-    def visitAtom_expr(self, ctx: Python3Parser.Atom_exprContext) -> Any:
-        """Prune single-child atom expression wrappers.
-
-        Args:
-            ctx: Atom expression context.
-
-        Returns:
-            Any: Compressed child node.
-        """
-        return self.prune_single_child(ctx)
-
-    def visitExpr_stmt(self, ctx: Python3Parser.Expr_stmtContext) -> Any:
-        """Prune single-child expression statement wrappers.
-
-        Args:
-            ctx: Expression statement context.
-
-        Returns:
-            Any: Compressed child node.
-        """
-        return self.prune_single_child(ctx)
-
-    def visitTfpdef(self, ctx: Python3Parser.TfpdefContext) -> Any:
-        """Prune single-child typed parameter definition wrappers.
-
-        Args:
-            ctx: Typed parameter definition context.
-
-        Returns:
-            Any: Compressed child node.
-        """
-        return self.prune_single_child(ctx)
-
-    def visitTerminal(self, node: TerminalNode) -> TerminalNode | None:
-        """Filter out indentation, dedentation, and newline tokens.
-
-        Args:
-            node: Terminal token leaf node.
-
-        Returns:
-            TerminalNode | None: Terminal node, or None if token represents whitespace formatting.
-        """
-        sym = node.getSymbol()
-        if sym.type in [Python3Parser.NEWLINE, Python3Parser.INDENT, Python3Parser.DEDENT]:
-            return None
-        return super().visitTerminal(node)
+    @classmethod
+    def _unwrap_if_single_wildcard(cls, arena: TreeArena, node_id: NodeId) -> None:
+        nodes = arena.nodes
+        if len(nodes[node_id].children) != 1:
+            return
+        child_id = nodes[node_id].children[0]
+        if nodes[child_id].kind not in _WILDCARD_KINDS:
+            return
+        cls.replace_in_parent(arena, node_id, child_id)
 
 
-__all__ = ["BlockEndContext", "TreePruner"]
+__all__ = ["TreePruner"]
