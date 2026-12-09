@@ -201,6 +201,24 @@ class Python_to_PDA(Generic_to_PDA, Python3ParserVisitor):
             return isinstance(inner, (Python3Parser.Var_wildcardContext, Python3Parser.Simple_wildcardContext))
         return False
 
+    @staticmethod
+    def _needs_docstring_skip(stmt: Any) -> bool:
+        """Return True when a leading statement needs an explicit optional docstring-skip path."""
+        if Matcher._is_docstring_stmt(stmt):
+            return False
+        return (
+            Generic_to_PDA.lookahead(
+                stmt,
+                (
+                    Python3Parser.Subpattern_callContext,
+                    Python3Parser.Compound_subpattern_callContext,
+                    Python3Parser.Number_wildcardContext,
+                    Python3Parser.Multiple_compound_wildcardContext,
+                ),
+            )
+            is not None
+        )
+
     def _emit_path(
         self,
         start: int,
@@ -213,6 +231,21 @@ class Python_to_PDA(Generic_to_PDA, Python3ParserVisitor):
             self.pda.add_transition(Transition(curr, "", condition, nav, nxt, push))
             curr = nxt
         return curr
+
+    def _emit_path_to(
+        self,
+        start: int,
+        steps: list[tuple[NodeTransition, list[NavigationAlphabet], str]],
+        target: int,
+    ) -> None:
+        """Emit a linear chain of transitions from start terminating at target."""
+        curr = start
+        for condition, nav, push in steps[:-1]:
+            nxt = self.pda.new_state()
+            self.pda.add_transition(Transition(curr, "", condition, nav, nxt, push))
+            curr = nxt
+        condition, nav, push = steps[-1]
+        self.pda.add_transition(Transition(curr, "", condition, nav, target, push))
 
     def _visit_with_context(
         self,
@@ -311,10 +344,11 @@ class Python_to_PDA(Generic_to_PDA, Python3ParserVisitor):
         if not ctx.children:
             return super().visitChildren(ctx)
         children = self._prepare_children(ctx)
-        emit_skip = bool(children and not Matcher._is_docstring_stmt(children[0]))
-        if emit_skip and _is_trace_enabled():
-            logger.trace("Enabling optional leading docstring skip for File_inputContext")
-        return self._visit_children_with_optional_docstring(ctx, children, emit_docstring_skip=emit_skip)
+        if children and self._needs_docstring_skip(children[0]):
+            if _is_trace_enabled():
+                logger.trace("Enabling optional leading docstring skip for File_inputContext")
+            return self._visit_children_with_optional_docstring(ctx, children, emit_docstring_skip=True)
+        return super().visitChildren(ctx)
 
     def visitStmt(self, ctx: Python3Parser.StmtContext) -> Any:
         """Visit statement context and route subpattern calls or double wildcards.
@@ -510,29 +544,49 @@ class Python_to_PDA(Generic_to_PDA, Python3ParserVisitor):
         if _is_debug_enabled():
             logger.debug(f"Compiling decorator-transparent Compound_stmtContext for {child.__class__.__name__}")
 
-        old_depth, old_move_to_B, is_last_branch = self.depth, list(self.move_to_B), self._get_is_last_branch()
+        old_depth = self.depth
         q_in_compound = self._enter_node(ctx.__class__.__name__, 1, 1)
+        self.depth = old_depth + 1
+        q_body = self.add_body_transition(allow_multiple_compound=False)
+        q_target = self.pda.new_state()
 
-        q_end_undec = self._visit_with_context(child, q_in_compound, old_depth + 1, old_move_to_B, is_last_branch)
-
-        decorated_steps: list[tuple[NodeTransition, list[NavigationAlphabet], str]] = [
-            (NodeTransition("DecoratedContext", 2, 2), [NavigationAlphabet.LEFT_CHILD], "I"),
-            (NodeTransition("DecoratorsContext", 1, math.inf), [NavigationAlphabet.RIGHT_SIBLING], ""),
-        ]
-        if not is_func_or_class:
-            decorated_steps.extend([
-                (NodeTransition("Async_funcdefContext", 2, 2), [NavigationAlphabet.LEFT_CHILD], "I"),
-                (NodeTransition("async"), [NavigationAlphabet.RIGHT_SIBLING], ""),
-            ])
-
-        q_dec_entry = self._emit_path(q_in_compound, decorated_steps)
-        target_node = child if is_func_or_class else child.children[1]
-        target_depth = old_depth + (2 if is_func_or_class else 3)
-        q_end_dec = self._visit_with_context(target_node, q_dec_entry, target_depth, old_move_to_B, is_last_branch)
+        if is_func_or_class:
+            self.pda.add_transition(Transition(q_body, "", NodeTransition(""), [], q_target, ""))
+            self._emit_path_to(
+                q_body,
+                [
+                    (NodeTransition("DecoratedContext", 2, 2), [NavigationAlphabet.LEFT_CHILD], "I"),
+                    (NodeTransition("DecoratorsContext", 1, math.inf), [NavigationAlphabet.RIGHT_SIBLING], ""),
+                ],
+                q_target,
+            )
+            target_node = child
+        else:
+            self._emit_path_to(
+                q_body,
+                [
+                    (NodeTransition("Async_stmtContext", 2, 2), [NavigationAlphabet.LEFT_CHILD], "I"),
+                    (NodeTransition("async"), [NavigationAlphabet.RIGHT_SIBLING], ""),
+                ],
+                q_target,
+            )
+            self._emit_path_to(
+                q_body,
+                [
+                    (NodeTransition("DecoratedContext", 2, 2), [NavigationAlphabet.LEFT_CHILD], "I"),
+                    (NodeTransition("DecoratorsContext", 1, math.inf), [NavigationAlphabet.RIGHT_SIBLING], ""),
+                    (NodeTransition("Async_funcdefContext", 2, 2), [NavigationAlphabet.LEFT_CHILD], "I"),
+                    (NodeTransition("async"), [NavigationAlphabet.RIGHT_SIBLING], ""),
+                ],
+                q_target,
+            )
+            target_node = child.children[1]
 
         if _is_trace_enabled():
-            logger.trace(f"Compound_stmtContext branches completed: undecorated={q_end_undec}, decorated={q_end_dec}")
-        self._merge_states([q_end_undec, q_end_dec])
+            logger.trace(f"Sharing compiled subtree for {target_node.__class__.__name__} via q_body={q_body} -> q_target={q_target}")
+        self.current_state = q_target
+        self.depth = 0
+        target_node.accept(self)
         return q_in_compound
 
     def visitBlock(self, ctx: Python3Parser.BlockContext) -> Any:
@@ -577,7 +631,7 @@ class Python_to_PDA(Generic_to_PDA, Python3ParserVisitor):
 
         if (
             isinstance(ctx.parentCtx, (Python3Parser.FuncdefContext, Python3Parser.ClassdefContext))
-            and not Matcher._is_docstring_stmt(children[0])
+            and self._needs_docstring_skip(children[0])
         ):
             if _is_trace_enabled():
                 logger.trace(
@@ -600,23 +654,36 @@ class Python_to_PDA(Generic_to_PDA, Python3ParserVisitor):
         next_state = self._enter_node(ctx.__class__.__name__, 2, 3)
 
         q_after_lhs = self._visit_with_context(children[0], next_state, 0, [], False)
-        q_end_plain = self._visit_sequence(children[1:], q_after_lhs, old_depth, old_move_to_B, is_last_branch)
+        self.current_state = q_after_lhs
+        self.depth = old_depth + 1
+        self.move_to_B = old_move_to_B
+        self._set_is_last_branch(is_last_branch)
+        q_body = self.add_body_transition(allow_multiple_compound=False)
+        q_rhs_entry = self.pda.new_state()
 
-        q_ann_rhs = self._emit_path(
-            q_after_lhs,
+        self._emit_path_to(
+            q_body,
+            [
+                (NodeTransition("="), [NavigationAlphabet.RIGHT_SIBLING], ""),
+                (NodeTransition("Testlist_star_exprContext", 1, 1), [NavigationAlphabet.LEFT_CHILD], "I"),
+            ],
+            q_rhs_entry,
+        )
+        self._emit_path_to(
+            q_body,
             [
                 (NodeTransition("AnnassignContext", 3, 3), [NavigationAlphabet.LEFT_CHILD], "I"),
                 (NodeTransition(""), [NavigationAlphabet.RIGHT_SIBLING], ""),
                 (NodeTransition("="), [NavigationAlphabet.RIGHT_SIBLING], ""),
             ],
-        )
-        q_end_ann = self._visit_with_context(
-            children[2].children[0], q_ann_rhs, old_depth + 2, old_move_to_B, is_last_branch
+            q_rhs_entry,
         )
 
         if _is_trace_enabled():
-            logger.trace(f"Expr_stmtContext assignment branches completed: plain={q_end_plain}, annotated={q_end_ann}")
-        self._merge_states([q_end_plain, q_end_ann])
+            logger.trace(f"Sharing RHS ExprContext subtree via q_body={q_body} -> q_rhs_entry={q_rhs_entry}")
+        self.current_state = q_rhs_entry
+        self.depth = 0
+        children[2].children[0].accept(self)
         return next_state
 
     def visitParameters(self, ctx: Python3Parser.ParametersContext) -> Any:
