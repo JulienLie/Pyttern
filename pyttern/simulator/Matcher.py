@@ -365,6 +365,37 @@ class Matcher:
         return _to_symbol_str(val)
 
     @staticmethod
+    def _is_docstring_stmt(node: Any) -> bool:
+        """Checks whether a statement AST node is a standalone string-literal docstring."""
+        if not isinstance(node, Python3Parser.StmtContext):
+            return False
+        stmt_children = getattr(node, "children", None)
+        if not stmt_children or len(stmt_children) != 1:
+            return False
+        simple_stmts = stmt_children[0]
+        if not isinstance(simple_stmts, Python3Parser.Simple_stmtsContext):
+            return False
+        simple_stmts_children = getattr(simple_stmts, "children", None)
+        if not simple_stmts_children or len(simple_stmts_children) != 1:
+            return False
+        simple_stmt = simple_stmts_children[0]
+        if not isinstance(simple_stmt, Python3Parser.Simple_stmtContext):
+            return False
+        simple_stmt_children = getattr(simple_stmt, "children", None)
+        if not simple_stmt_children or len(simple_stmt_children) != 1:
+            return False
+        expr = simple_stmt_children[0]
+        if not isinstance(expr, Python3Parser.ExprContext):
+            return False
+        expr_children = getattr(expr, "children", None)
+        if not expr_children:
+            return False
+        return all(
+            isinstance(child, TerminalNode) and child.getSymbol().type == Python3Parser.STRING
+            for child in expr_children
+        )
+
+    @staticmethod
     def _match_node(input: Any, A: NodeTransition) -> bool:
         """Checks whether an AST node matches the given node transition condition.
 
@@ -379,6 +410,12 @@ class Matcher:
         down, up = A.down, A.up
         if name == "":
             return True
+
+        if name == "__DOCSTRING__":
+            matched = Matcher._is_docstring_stmt(input)
+            if _is_trace_enabled():
+                logger.trace(f"Checking __DOCSTRING__ against {_describe_node(input)} -> {matched}")
+            return matched
 
         if isinstance(input, TerminalNode):
             return str(input) == name

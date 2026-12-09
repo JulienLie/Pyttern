@@ -60,7 +60,7 @@ parameters: '(' (tfpdef ('=' expr)? (',' tfpdef ('=' expr)?)* (',' (
       | '**' tfpdef ','? )? )?
       | '*' tfpdef? (',' tfpdef ('=' expr)?)* (',' ('**' tfpdef ','? )? )?
       | '**' tfpdef ','?)? ')';
-tfpdef: name (':' expr)? | expr_wildcard | number_wildcard | list_wildcard;
+tfpdef: (name | expr_wildcard) (':' expr)? | number_wildcard | list_wildcard;
 varargslist: (vfpdef ('=' expr)? (',' vfpdef ('=' expr)?)* (',' (
         '*' vfpdef? (',' vfpdef ('=' expr)?)* (',' ('**' vfpdef ','? )? )?
       | '**' vfpdef (',')?)?)?

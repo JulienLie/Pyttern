@@ -86,6 +86,49 @@ class Generic_to_PDA(metaclass=abc.ABCMeta):
         self.dict_pda["__main__"] = self.pda
         return self.dict_pda
 
+    def _get_is_last_branch(self) -> bool:
+        """Return whether the compiler is currently on the terminal AST branch."""
+        return self.__is_last_branch
+
+    def _set_is_last_branch(self, value: bool) -> None:
+        """Update whether the compiler is currently on the terminal AST branch."""
+        self.__is_last_branch = value
+
+    def _merge_states(self, states: list[int]) -> int:
+        """Merge multiple alternative branch end states into a single state via epsilon transitions."""
+        q_merge = self.pda.new_state()
+        if _is_trace_enabled():
+            logger.trace(f"Merging states {states} into {q_merge}")
+        for state in states:
+            self.pda.add_transition(Transition(state, "", NodeTransition(""), [], q_merge, ""))
+        self.current_state = q_merge
+        return q_merge
+
+    def _enter_node(self, name: str, down: int | float, up: int | float) -> int:
+        """Emit a downward LEFT_CHILD transition into an AST node and advance current_state."""
+        next_state = self.pda.new_state()
+        if _is_trace_enabled():
+            logger.trace(f"Entering node {name} ({down}, {up}): {self.current_state} -> {next_state}")
+        transition = Transition(
+            self.current_state,
+            "",
+            NodeTransition(name, down, up),
+            [NavigationAlphabet.LEFT_CHILD],
+            next_state,
+            "I",
+        )
+        self.pda.add_transition(transition)
+        self.current_state = next_state
+        return next_state
+
+    def _prepare_children(self, node: Any) -> list[Any]:
+        """Copy node children and prune trailing double wildcards when multiple children exist."""
+        children = list(node.children)
+        while len(children) > 1 and self.lookahead(children[-1], self.remove_double_wildcard):
+            children.pop()
+            logger.trace("Remove double wildcard")
+        return children
+
     @abc.abstractmethod
     def define_boundaries(self, ctx: Any) -> tuple[int, int | float]:
         """Compute minimum down and up tree traversal boundaries for a given context.
