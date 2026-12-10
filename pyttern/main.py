@@ -33,7 +33,7 @@ class PytternMatcher:
         match_details: bool = False,
         stop_at_first: bool | None = None,
         catalog: SubPatternCatalog | None = None,
-        prune_type_annotations: bool = True,
+        prune_type_annotations: bool | None = None,
     ) -> None:
         """Initialize the matcher coordinator.
 
@@ -41,10 +41,11 @@ class PytternMatcher:
             match_details: If True, returns detailed match records and bindings.
             stop_at_first: If True, stops simulation immediately on first match.
             catalog: Optional subpattern catalog to use.
-            prune_type_annotations: Whether to prune Python type annotations before matching.
+            prune_type_annotations: Controls Python type annotation handling
+                (None for lossless transparent matching, True to prune, False for strict).
         """
         self.match_details = match_details
-        self.prune_type_annotations = prune_type_annotations
+        self.prune_type_annotations: bool | None = prune_type_annotations
         if not match_details:
             self.stop_at_first = True
         else:
@@ -169,7 +170,7 @@ def match_files(
     match_details: bool = False,
     stop_at_first: bool = True,
     catalog: SubPatternCatalog | None = None,
-    prune_type_annotations: bool = True,
+    prune_type_annotations: bool | None = None,
 ) -> bool | tuple[bool, MatchSet]:
     """Helper function to execute pattern matching against files on disk.
 

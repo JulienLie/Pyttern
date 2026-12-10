@@ -25,7 +25,7 @@ class PatternCompiler:
         self,
         language: Languages | str | BaseProcessor,
         catalog: SubPatternCatalog | None = None,
-        prune_type_annotations: bool = True,
+        prune_type_annotations: bool | None = None,
     ) -> None:
         self.language: Languages | None
         if isinstance(language, BaseProcessor):

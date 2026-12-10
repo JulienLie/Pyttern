@@ -23,8 +23,17 @@ if TYPE_CHECKING:
 class PythonProcessor(BaseProcessor):
     """Language processor implementation for Python source and Pyttern pattern files."""
 
-    def __init__(self, prune_type_annotations: bool = True) -> None:
-        self.prune_type_annotations: bool = prune_type_annotations
+    def __init__(self, prune_type_annotations: bool | None = None) -> None:
+        """Initialize the Python processor.
+
+        Args:
+            prune_type_annotations: Controls Python type annotation handling:
+                ``None`` (default) keeps CSTs lossless and enables PDA-level
+                transparent type matching; ``True`` strips type annotations via
+                ``TypeAnnotationPruner``; ``False`` preserves annotations and
+                requires exact type matches.
+        """
+        self.prune_type_annotations: bool | None = prune_type_annotations
 
     def generate_tree_from_code(self, code: str) -> TreeArena:
         """Parses Python code or pattern string into a pruned `TreeArena`."""
@@ -39,8 +48,8 @@ class PythonProcessor(BaseProcessor):
             return self.generate_tree_from_code(f.read())
 
     def prune_tree(self, arena: TreeArena) -> TreeArena:
-        """Apply configured pruning passes (`TypeAnnotationPruner` + `TreePruner`)."""
-        if self.prune_type_annotations:
+        """Apply configured pruning passes (`TypeAnnotationPruner` when `True` + `TreePruner`)."""
+        if self.prune_type_annotations is True:
             TypeAnnotationPruner.prune(arena)
         TreePruner.prune(arena)
         return arena

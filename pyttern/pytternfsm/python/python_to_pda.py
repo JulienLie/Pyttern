@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from loguru import logger
+
 from ..generic_to_pda import CompoundWildcardSpec, Generic_to_PDA, GrammarSpec
 from ...simulator.pda.PDA import PDA
+from ...simulator.pda.PDA_alphabets import NavigationAlphabet
+from ...simulator.pda.transition import NodeTransition, Transition
 from ...treesitter.tree_arena import NodeId, TreeArena
 
 if TYPE_CHECKING:
@@ -50,18 +54,59 @@ PYTHON_COMPOUND_SPEC = CompoundWildcardSpec(
 )
 
 
+_INF: float = float("inf")
+
+_NON_TYPED_PARAM_KINDS: frozenset[str] = frozenset(
+    {
+        "typed_parameter",
+        "typed_default_parameter",
+        "default_parameter",
+        "multiple_wildcard",
+        "number_wildcard",
+        "call_wildcard",
+        "compound_call_wildcard",
+        "positional_separator",
+        "keyword_separator",
+    }
+)
+
+
+def _is_trace_enabled() -> bool:
+    """Return True if any loguru handler is active at TRACE level or below."""
+    core = getattr(logger, "_core", None)
+    handlers = getattr(core, "handlers", None)
+    return any(h._levelno <= 5 for h in handlers.values()) if handlers else False
+
+
+def _is_debug_enabled() -> bool:
+    """Return True if any loguru handler is active at DEBUG level or below."""
+    core = getattr(logger, "_core", None)
+    handlers = getattr(core, "handlers", None)
+    return any(h._levelno <= 10 for h in handlers.values()) if handlers else False
+
+
 class Python_to_PDA(Generic_to_PDA):
     """Compiles a pruned `tree-sitter-pyttern` `TreeArena` into a dictionary of PDAs."""
 
     def __init__(
         self,
         catalog: SubPatternCatalog | None = None,
-        prune_type_annotations: bool = True,
+        prune_type_annotations: bool | None = None,
         is_statement_site: bool = True,
     ) -> None:
+        """Initialize the Python pattern-to-PDA compiler.
+
+        Args:
+            catalog: Optional catalog of subpattern definitions.
+            prune_type_annotations: Type annotation mode (`None` enables lossless
+                PDA-level transparency, `True` relies on pre-pruning, `False`
+                enforces exact type annotations).
+            is_statement_site: Whether the root node is compiled in statement position.
+        """
         super().__init__()
         self.catalog: SubPatternCatalog | None = catalog
-        self.prune_type_annotations: bool = prune_type_annotations
+        self.prune_type_annotations: bool | None = prune_type_annotations
+        self.transparent_types: bool = prune_type_annotations is None
         self.root_is_statement: bool = is_statement_site
 
     def compile(self, arena: TreeArena) -> dict[str, PDA]:
@@ -80,13 +125,27 @@ class Python_to_PDA(Generic_to_PDA):
             return self.visit_block_end(arena, node_id)
 
         kind = node.kind
+        if kind in ("function_definition", "class_definition"):
+            parent_id = arena.parent(node_id)
+            if parent_id is None or arena.nodes[parent_id].kind != "decorated_definition":
+                return self._visit_transparent_definition(arena, node_id)
+            return self._compile_definition_node(arena, node_id, emit_stmt_loop=False)
+        if kind == "decorated_definition":
+            return self._visit_decorated_definition(arena, node_id)
         if kind in PYTHON_GRAMMAR.list_containers:
             res = self.visit_zero_or_more_container(
                 arena, node_id, PYTHON_GRAMMAR.bound_open, PYTHON_GRAMMAR.bound_close
             )
             if res is not None:
                 return res
+            if kind == "parameters" and self.transparent_types:
+                return self._visit_parameters_container(arena, node_id)
             return self.visit_children(arena, node_id)
+        if kind == "default_parameter" and self.transparent_types:
+            return self._visit_transparent_default_param(arena, node_id)
+        if kind == "assignment" and self.transparent_types:
+            if self._is_plain_assignment(arena, node_id):
+                return self._visit_transparent_assignment(arena, node_id)
 
         if kind == "simple_wildcard":
             return self.visit_simple_wildcard()
@@ -116,6 +175,12 @@ class Python_to_PDA(Generic_to_PDA):
         return self.visit_children(arena, node_id)
 
     def visit_children(self, arena: TreeArena, node_id: NodeId) -> int:
+        """Compile an internal CST node and its children into PDA transitions."""
+        return self._visit_children_inner(arena, node_id, emit_stmt_loop=True)
+
+    def _visit_children_inner(
+        self, arena: TreeArena, node_id: NodeId, emit_stmt_loop: bool = True
+    ) -> int:
         node = arena.nodes[node_id]
         if not node.children:
             return self.visit_terminal(arena, node_id)
@@ -123,7 +188,8 @@ class Python_to_PDA(Generic_to_PDA):
         children = self.prepare_children(arena, node_id, PYTHON_GRAMMAR)
         down, up = self.define_boundaries(arena, node_id, PYTHON_GRAMMAR)
 
-        self.emit_skippable_stmt_loop_if_needed(arena, node_id)
+        if emit_stmt_loop:
+            self.emit_skippable_stmt_loop_if_needed(arena, node_id)
 
         next_state = self.pda.new_state()
         self.add_node_lc(self.current_state, node.kind, down, up, next_state)
@@ -136,6 +202,288 @@ class Python_to_PDA(Generic_to_PDA):
                 self.restore_for_last_child(frame, 1)
             self.visit_node(arena, cid)
 
+        return next_state
+
+    def _compile_definition_node(
+        self, arena: TreeArena, node_id: NodeId, emit_stmt_loop: bool
+    ) -> int:
+        if arena.nodes[node_id].kind == "function_definition" and self.transparent_types:
+            return self._visit_function_definition(arena, node_id, emit_stmt_loop=emit_stmt_loop)
+        return self._visit_children_inner(arena, node_id, emit_stmt_loop=emit_stmt_loop)
+
+    def _visit_transparent_definition(self, arena: TreeArena, node_id: NodeId) -> int:
+        """Compile an undecorated `def`/`class` so it also matches decorated targets."""
+        kind = arena.nodes[node_id].kind
+        if _is_debug_enabled():
+            logger.debug(f"Compiling decorator-transparent {kind}")
+        self.emit_skippable_stmt_loop_if_needed(arena, node_id)
+
+        q_body = self.add_body_transition(False)
+        q_def_entry = self.pda.new_state()
+
+        # Undecorated branch
+        self.add_epsilon(q_body, q_def_entry)
+
+        # Decorated branch: decorated_definition -> 1+ decorator -> definition
+        q_decos = self.pda.new_state()
+        self.add_node_lc(q_body, "decorated_definition", 2, _INF, q_decos)
+        q_decos_more = self.pda.new_state()
+        self.pda.add_transition(
+            Transition(
+                q_decos,
+                [],
+                NodeTransition("decorator", 1, _INF),
+                [NavigationAlphabet.RIGHT_SIBLING],
+                q_decos_more,
+                [],
+            )
+        )
+        self.pda.add_transition(
+            Transition(
+                q_decos_more,
+                [],
+                NodeTransition("decorator", 1, _INF),
+                [NavigationAlphabet.RIGHT_SIBLING],
+                q_decos_more,
+                [],
+            )
+        )
+        self.add_epsilon(q_decos_more, q_def_entry)
+
+        if _is_trace_enabled():
+            logger.trace(
+                f"Sharing {kind} subtree via q_body={q_body} -> q_def_entry={q_def_entry}"
+            )
+        self.current_state = q_def_entry
+        self.depth = 0
+        return self._compile_definition_node(arena, node_id, emit_stmt_loop=False)
+
+    def _visit_decorated_definition(self, arena: TreeArena, node_id: NodeId) -> int:
+        """Compile an explicit `@decorator` definition allowing in-order subset matching."""
+        children = self.prepare_children(arena, node_id, PYTHON_GRAMMAR)
+        down = max(1, len(children))
+        if _is_debug_enabled():
+            logger.debug(
+                f"Compiling explicit decorated_definition with {len(children)} children (in-order subset)"
+            )
+        self.emit_skippable_stmt_loop_if_needed(arena, node_id)
+
+        next_state = self.pda.new_state()
+        self.add_node_lc(self.current_state, "decorated_definition", down, _INF, next_state)
+        self.current_state = next_state
+
+        frame = self.enter_branch()
+        last_idx = len(children) - 1
+        for i, cid in enumerate(children):
+            self.pda.add_transition(
+                Transition(
+                    self.current_state,
+                    [],
+                    NodeTransition("decorator", 1, _INF),
+                    [NavigationAlphabet.RIGHT_SIBLING],
+                    self.current_state,
+                    [],
+                )
+            )
+            if i == last_idx:
+                self.restore_for_last_child(frame, 1)
+            self.visit_node(arena, cid)
+        return next_state
+
+    def _emit_optional_type_skip(self) -> int:
+        """Emit an optional `type` sibling skip transition and advance `current_state`."""
+        q_next = self.pda.new_state()
+        self.add_epsilon(self.current_state, q_next)
+        self.pda.add_transition(
+            Transition(
+                self.current_state,
+                [],
+                NodeTransition("type", 1, _INF),
+                [NavigationAlphabet.RIGHT_SIBLING],
+                q_next,
+                [],
+            )
+        )
+        if _is_trace_enabled():
+            logger.trace(f"Added optional type skip {self.current_state} -> {q_next}")
+        self.current_state = q_next
+        return q_next
+
+    def _visit_function_definition(
+        self, arena: TreeArena, node_id: NodeId, emit_stmt_loop: bool
+    ) -> int:
+        """Compile `function_definition` with transparent return type skipping when unannotated."""
+        children = self.prepare_children(arena, node_id, PYTHON_GRAMMAR)
+        has_return_type = any(
+            arena.nodes[c].field_name == "return_type"
+            or (not arena.nodes[c].is_named and arena.nodes[c].text.strip() == "->")
+            for c in children
+        )
+        if (
+            has_return_type
+            or len(children) < 2
+            or arena.nodes[children[-1]].kind != "block"
+        ):
+            return self._visit_children_inner(arena, node_id, emit_stmt_loop=emit_stmt_loop)
+
+        if _is_debug_enabled():
+            logger.debug("Compiling return-type-transparent function_definition")
+        down, up = self.define_boundaries(arena, node_id, PYTHON_GRAMMAR)
+        up = _INF if up == _INF else up + 2
+
+        if emit_stmt_loop:
+            self.emit_skippable_stmt_loop_if_needed(arena, node_id)
+
+        next_state = self.pda.new_state()
+        self.add_node_lc(self.current_state, "function_definition", down, up, next_state)
+        self.current_state = next_state
+
+        frame = self.enter_branch()
+        for cid in children[:-1]:
+            self.visit_node(arena, cid)
+
+        # Allow optional `-> <type>` before `block`
+        q_before_body = self.pda.new_state()
+        self.add_epsilon(self.current_state, q_before_body)
+        q_ret_type = self.pda.new_state()
+        self.pda.add_transition(
+            Transition(
+                self.current_state,
+                [],
+                NodeTransition.exact("->", 1),
+                [NavigationAlphabet.RIGHT_SIBLING],
+                q_ret_type,
+                [],
+            )
+        )
+        self.pda.add_transition(
+            Transition(
+                q_ret_type,
+                [],
+                NodeTransition("type", 1, _INF),
+                [NavigationAlphabet.RIGHT_SIBLING],
+                q_before_body,
+                [],
+            )
+        )
+        self.current_state = q_before_body
+
+        self.restore_for_last_child(frame, 1)
+        self.visit_node(arena, children[-1])
+        return next_state
+
+    def _visit_parameters_container(self, arena: TreeArena, node_id: NodeId) -> int:
+        """Compile `parameters` allowing plain parameters to match `typed_parameter` targets."""
+        if not arena.nodes[node_id].children:
+            return self.visit_terminal(arena, node_id)
+
+        children = self.prepare_children(arena, node_id, PYTHON_GRAMMAR)
+        down, up = self.define_boundaries(arena, node_id, PYTHON_GRAMMAR)
+
+        next_state = self.pda.new_state()
+        self.add_node_lc(self.current_state, "parameters", down, up, next_state)
+        self.current_state = next_state
+
+        frame = self.enter_branch()
+        last_idx = len(children) - 1
+        for i, cid in enumerate(children):
+            if i == last_idx:
+                self.restore_for_last_child(frame, 1)
+            cnode = arena.nodes[cid]
+            if cnode.is_named and cnode.kind not in _NON_TYPED_PARAM_KINDS:
+                self._visit_transparent_param(arena, cid)
+            else:
+                self.visit_node(arena, cid)
+        return next_state
+
+    def _visit_transparent_param(self, arena: TreeArena, node_id: NodeId) -> int:
+        """Compile a plain parameter to match either itself or `typed_parameter(<self>, type)`."""
+        if _is_trace_enabled():
+            logger.trace(f"Compiling type-transparent parameter kind={arena.nodes[node_id].kind}")
+        entry_state = self.current_state
+        saved_depth = self.depth
+        saved_move_to_b = list(self.move_to_b)
+        saved_is_last = self.is_last_branch
+
+        # Branch 1: unannotated parameter
+        self.visit_node(arena, node_id)
+        q_end_plain = self.current_state
+
+        # Branch 2: typed_parameter wrapping the parameter and a trailing `type`
+        q_in_typed = self.pda.new_state()
+        self.add_node_lc(entry_state, "typed_parameter", 2, 2, q_in_typed)
+        self.current_state = q_in_typed
+        self.depth = 0
+        self.move_to_b = []
+        self.is_last_branch = False
+        self.visit_node(arena, node_id)
+
+        self.depth = saved_depth + 1
+        self.move_to_b = saved_move_to_b
+        self.is_last_branch = saved_is_last
+        self.add_up_transition(NodeTransition("type", 1, _INF))
+        q_end_typed = self.current_state
+
+        q_merge = self.pda.new_state()
+        self.add_epsilon(q_end_plain, q_merge)
+        self.add_epsilon(q_end_typed, q_merge)
+        self.current_state = q_merge
+        return q_merge
+
+    def _visit_transparent_default_param(self, arena: TreeArena, node_id: NodeId) -> int:
+        """Compile `default_parameter` so it also matches `typed_default_parameter` targets."""
+        children = self.prepare_children(arena, node_id, PYTHON_GRAMMAR)
+        if len(children) != 3:
+            return self._visit_children_inner(arena, node_id, emit_stmt_loop=False)
+
+        if _is_trace_enabled():
+            logger.trace("Compiling type-transparent default_parameter")
+        entry_state = self.current_state
+        q_lhs = self.pda.new_state()
+        self.add_node_lc(entry_state, "default_parameter", 3, 3, q_lhs)
+        self.add_node_lc(entry_state, "typed_default_parameter", 4, 4, q_lhs)
+        self.current_state = q_lhs
+
+        frame = self.enter_branch()
+        self.visit_node(arena, children[0])
+        self._emit_optional_type_skip()
+        self.visit_node(arena, children[1])
+        self.restore_for_last_child(frame, 1)
+        self.visit_node(arena, children[2])
+        return q_lhs
+
+    @staticmethod
+    def _is_plain_assignment(arena: TreeArena, node_id: NodeId) -> bool:
+        """Return True when `assignment` is a 3-child `left = right` without a `type` node."""
+        children = arena.nodes[node_id].children
+        if len(children) != 3:
+            return False
+        if any(
+            arena.nodes[c].field_name == "type" or arena.nodes[c].kind == "type"
+            for c in children
+        ):
+            return False
+        eq_node = arena.nodes[children[1]]
+        return not eq_node.is_named and eq_node.text.strip() == "="
+
+    def _visit_transparent_assignment(self, arena: TreeArena, node_id: NodeId) -> int:
+        """Compile `left = right` assignment so it also matches `left: T = right` targets."""
+        children = arena.nodes[node_id].children
+        if _is_debug_enabled():
+            logger.debug("Compiling type-transparent assignment")
+
+        self.emit_skippable_stmt_loop_if_needed(arena, node_id)
+
+        next_state = self.pda.new_state()
+        self.add_node_lc(self.current_state, "assignment", 3, 4, next_state)
+        self.current_state = next_state
+
+        frame = self.enter_branch()
+        self.visit_node(arena, children[0])
+        self._emit_optional_type_skip()
+        self.visit_node(arena, children[1])
+        self.restore_for_last_child(frame, 1)
+        self.visit_node(arena, children[2])
         return next_state
 
     def visit_multiple_wildcard(self, arena: TreeArena, node_id: NodeId) -> int:
