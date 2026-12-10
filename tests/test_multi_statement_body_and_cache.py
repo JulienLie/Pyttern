@@ -154,8 +154,6 @@ def run():
 
 def test_catalog_cache_isolation_by_call_id(catalog):
     compiler = PatternCompiler(Languages.PYTHON, catalog=catalog)
-    # Clear cache before compiling to observe freshly cached call-site entries
-    catalog.clear_cache()
     pattern = compiler.compile("""
 def ?():
     ?$WithWrap(?lock1):
@@ -163,13 +161,15 @@ def ?():
     ?$WithWrap(?lock2):
         action_two()
 """)
-    # Check that catalog._compiled_cache contains distinct call-site entries
-    with_wrap_entries = [
-        key for key in catalog._compiled_cache.keys()
-        if key[0] == "WithWrap"
-    ]
-    # Expect 2 separate entries for the two distinct call sites
-    assert len(with_wrap_entries) >= 2
-    # Verify call_ids are distinct
-    call_ids = [k[1] for k in with_wrap_entries]
-    assert len(set(call_ids)) == len(call_ids)
+    code_ok = """
+def run():
+    with l1:
+        action_one()
+    with l2:
+        action_two()
+"""
+    res = pattern.matches(code_ok)
+    assert res.matched
+    assert res.binding is not None
+    assert res.binding["lock1"].getText() == "l1"
+    assert res.binding["lock2"].getText() == "l2"

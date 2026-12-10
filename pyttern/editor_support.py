@@ -7,15 +7,14 @@ pattern files and subpattern definitions.
 
 from __future__ import annotations
 
-import io
 import re
 from typing import Any
-from antlr4 import InputStream, CommonTokenStream
+
+import tree_sitter
 from loguru import logger
 
-from .antlr.python import Python3Parser
-from .antlr.python.Python3Lexer import Python3Lexer
-from .pyttern_error_listener import PytternErrorListener
+from .language_processors.languages import Languages
+from .treesitter.tree_arena import get_ts_parser
 
 # Pyttern-specific wildcard completion items
 PYTTERN_WILDCARDS: list[dict[str, str]] = [
@@ -264,31 +263,87 @@ def get_editor_completions(
     return filtered
 
 
-def run_diagnostics(code: str, entry_rule: str = "file_input") -> list[dict[str, Any]]:
+def _collect_ts_errors(
+    node: tree_sitter.Node,
+    source_bytes: bytes,
+    errors: list[dict[str, Any]],
+) -> None:
+    if node.is_missing:
+        row, col = node.start_point
+        errors.append(
+            {
+                "line": row + 1,
+                "column": col,
+                "end_line": row + 1,
+                "end_column": col + 1,
+                "severity": "error",
+                "message": f"missing {node.type}",
+                "msg": f"missing {node.type}",
+            }
+        )
+        return
+    if node.is_error:
+        srow, scol = node.start_point
+        erow, ecol = node.end_point
+        snippet = source_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace").strip()
+        sym = snippet[:32] if snippet else "<EOF>"
+        errors.append(
+            {
+                "line": srow + 1,
+                "column": scol,
+                "end_line": erow + 1,
+                "end_column": max(ecol, scol + 1),
+                "severity": "error",
+                "message": f"unexpected syntax near '{sym}'",
+                "msg": f"unexpected syntax near '{sym}'",
+            }
+        )
+        return
+    cursor = node.walk()
+    if cursor.goto_first_child():
+        while True:
+            child = cursor.node
+            if child is not None and child.has_error:
+                _collect_ts_errors(child, source_bytes, errors)
+            if not cursor.goto_next_sibling():
+                break
+
+
+def run_diagnostics(
+    code: str,
+    entry_rule: str = "file_input",
+    language: Languages = Languages.PYTHON,
+) -> list[dict[str, Any]]:
     """
-    Runs ANTLR syntax diagnostics on the given code.
+    Runs Tree-sitter syntax diagnostics on the given code.
 
     :param code: Source code.
-    :param entry_rule: ANTLR start rule ('file_input' or 'subpattern_input').
+    :param entry_rule: Legacy entry rule name (kept for API compatibility).
+    :param language: Target language (`Languages.PYTHON` or `Languages.JAVA`).
     :return: List of diagnostic dictionaries.
     """
-    code_normalized = code.strip() + "\n"
-    stream = InputStream(code_normalized)
+    code_normalized = code.strip() + "\n" if language == Languages.PYTHON else code
+    source_bytes = code_normalized.encode("utf-8")
 
-    logger.debug(f"Parsing code for diagnostics (rule={entry_rule})")
-    lexer = Python3Lexer(stream)
-    token_stream = CommonTokenStream(lexer)
-    parser = Python3Parser(token_stream)
+    logger.debug(f"Parsing code for diagnostics (rule={entry_rule}, lang={language.value})")
+    parser = get_ts_parser(language)
+    tree = parser.parse(source_bytes)
+    root = tree.root_node
 
-    error_buf = io.StringIO()
-    parser.removeErrorListeners()
-    error_listener = PytternErrorListener(error_buf)
-    parser.addErrorListener(error_listener)
+    errors: list[dict[str, Any]] = []
+    if root.has_error:
+        _collect_ts_errors(root, source_bytes, errors)
+        if not errors:
+            errors.append(
+                {
+                    "line": 1,
+                    "column": 0,
+                    "end_line": 1,
+                    "end_column": 1,
+                    "severity": "error",
+                    "message": "Syntax error",
+                }
+            )
 
-    if entry_rule == "subpattern_input":
-        parser.subpattern_input()
-    else:
-        parser.file_input()
-
-    logger.debug(f"Diagnostics complete, errors found: {len(error_listener.errors)}")
-    return error_listener.errors
+    logger.debug(f"Diagnostics complete, errors found: {len(errors)}")
+    return errors

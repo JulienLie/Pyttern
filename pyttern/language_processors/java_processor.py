@@ -1,99 +1,70 @@
-"""Java language processor for Pyttern."""
+"""Java language processor for Pyttern backed by `tree-sitter-jattern` and `TreeArena`."""
+
 from __future__ import annotations
 
-import io
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from antlr4 import CommonTokenStream, InputStream, ParserRuleContext
-from antlr4.tree.Tree import Tree
 from loguru import logger
 
-from .base_processor_interface import BaseProcessor
-from ..antlr.java.JavaLexer import JavaLexer
-from ..antlr.java.JavaParser import JavaParser
-from ..pyttern_error_listener import Python3ErrorListener
-from ..pytternfsm.PDA import PDA
 from ..pytternfsm.java.java_to_pda import Java_to_PDA
-from ..pytternfsm.java.tree_pruner import TreePruner
+from ..pytternfsm.java.tree_pruner import JavaTreePruner
+from ..pytternfsm.PDA import PDA
+from ..treesitter.tree_arena import TreeArena
+from .base_processor_interface import BaseProcessor
+from .languages import Languages
 
 if TYPE_CHECKING:
-    from ..subpattern.SubPattern import BaseSubPattern, SubPatternCallContext
     from ..subpattern.catalog import SubPatternCatalog
+    from ..subpattern.SubPattern import BaseSubPattern, SubPatternCallContext
 
 
 class JavaProcessor(BaseProcessor):
-    """
-    Language processor implementation for Java and Jattern (Java patterns).
-    """
+    """Language processor implementation for Java and Jattern (Java patterns)."""
 
-    def generate_tree_from_stream(self, stream: InputStream) -> ParserRuleContext | Tree:
-        """
-        Parses Java source from an ANTLR stream and returns a pruned parse tree.
+    def generate_tree_from_code(self, code: str) -> TreeArena:
+        """Parses Java source or Jattern pattern string into a pruned `TreeArena`."""
+        logger.debug("Generating Java parse tree (tree-sitter)")
+        arena = TreeArena.parse_for_language(code, Languages.JAVA)
+        return self.prune_tree(arena)
 
-        Args:
-            stream (InputStream): The ANTLR stream containing Java source code.
+    def generate_tree_from_file(self, file: str | Path) -> TreeArena:
+        """Reads a Java or Jattern file and returns its pruned `TreeArena`."""
+        with open(file, "r", encoding="utf-8") as f:
+            return self.generate_tree_from_code(f.read())
 
-        Returns:
-            ParserRuleContext | Tree: The pruned Java compilation unit parse tree.
-        """
-        logger.debug("Generating Java parse tree")
-        lexer = JavaLexer(stream)
-        token_stream = CommonTokenStream(lexer)
-        java_parser = JavaParser(token_stream)
-
-        fake_error_output = io.StringIO()
-        error_listener = Python3ErrorListener(fake_error_output)
-        java_parser.removeErrorListeners()
-        java_parser.addErrorListener(error_listener)
-
-        tree = java_parser.compilationUnit()
-        pruned_tree: ParserRuleContext | Tree = TreePruner().visit(tree)
-        return pruned_tree
+    def prune_tree(self, arena: TreeArena) -> TreeArena:
+        """Apply Java tree pruning in place and return `arena`."""
+        JavaTreePruner.prune(arena)
+        return arena
 
     def create_pda(
         self,
-        pattern_tree: ParserRuleContext | Tree,
+        pattern_tree: TreeArena,
         catalog: SubPatternCatalog | None = None,
     ) -> dict[str, PDA]:
-        """
-        Compiles a Java pattern parse tree into a Pushdown Automaton.
-
-        Args:
-            pattern_tree (ParserRuleContext | Tree): The Java pattern parse tree.
-            catalog (SubPatternCatalog | None): Optional subpattern catalog.
-
-        Returns:
-            dict[str, PDA]: A dictionary containing compiled PDA instances.
-        """
-        return Java_to_PDA().visit(pattern_tree)
+        """Compiles a Java pattern `TreeArena` into a dictionary of PDAs."""
+        return Java_to_PDA().compile(pattern_tree)
 
     def compile_subpattern(
         self,
         subpattern: BaseSubPattern,
-        context: SubPatternCallContext | ParserRuleContext | Tree | None,
+        context: SubPatternCallContext | None,
         catalog: SubPatternCatalog | None = None,
     ) -> dict[str, PDA]:
-        """
-        Compiles a subpattern definition into a Pushdown Automaton given a call context.
-
-        Args:
-            subpattern: The subpattern definition to compile.
-            context: The call context.
-            catalog: Optional subpattern catalog.
-
-        Raises:
-            NotImplementedError: Subpatterns are not yet supported for Java.
-        """
+        """Subpatterns are not yet supported for Java."""
         raise NotImplementedError("Subpatterns are not yet supported for Java.")
 
     def get_language_extensions(self) -> list[str]:
-        """
-        Returns supported file extensions for Java and Jattern files.
-
-        Returns:
-            list[str]: Supported extensions ['java', 'jav', 'jat'].
-        """
+        """Returns supported file extensions for Java and Jattern files."""
         return ["java", "jav", "jat"]
+
+    @staticmethod
+    def parse_diagnostics(code: str) -> list[dict[str, Any]]:
+        """Parses Java/Jattern code and returns syntax diagnostics."""
+        from ..editor_support import run_diagnostics
+
+        return run_diagnostics(code, entry_rule="program", language=Languages.JAVA)
 
 
 __all__ = ["JavaProcessor"]

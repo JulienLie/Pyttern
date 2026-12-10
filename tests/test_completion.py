@@ -1,10 +1,10 @@
 import pytest
-from pyttern.language_processors.python_processor import PythonProcessor
+from pyttern.editor_support import get_editor_completions
 
 def test_completion_wildcards():
     code = "x = ?"
     # Cursor right after the '?'
-    completions = PythonProcessor.get_completions(code, 0, 5)
+    completions = get_editor_completions(code, 0, 5)
     labels = [c["label"] for c in completions]
     
     assert "?" in labels
@@ -23,7 +23,7 @@ def test_completion_wildcards():
 def test_completion_wildcards_partial():
     code = "x = ?n"
     # Cursor after '?n'
-    completions = PythonProcessor.get_completions(code, 0, 6)
+    completions = get_editor_completions(code, 0, 6)
     labels = [c["label"] for c in completions]
     
     assert "?name" in labels
@@ -33,7 +33,7 @@ def test_completion_wildcards_partial():
 def test_completion_subpatterns():
     code = "$"
     # Cursor after '$'
-    completions = PythonProcessor.get_completions(code, 0, 1)
+    completions = get_editor_completions(code, 0, 1)
     labels = [c["label"] for c in completions]
     
     assert "$&Name(args)" in labels
@@ -45,7 +45,7 @@ def test_completion_subpatterns():
 def test_completion_pyttern_api():
     code = "mat"
     # Cursor after 'mat'
-    completions = PythonProcessor.get_completions(code, 0, 3)
+    completions = get_editor_completions(code, 0, 3)
     labels = [c["label"] for c in completions]
     
     assert "match_files" in labels
@@ -55,7 +55,7 @@ def test_completion_pyttern_api():
 def test_completion_python_keywords():
     code = "de"
     # Cursor after 'de'
-    completions = PythonProcessor.get_completions(code, 0, 2)
+    completions = get_editor_completions(code, 0, 2)
     labels = [c["label"] for c in completions]
     
     assert "def" in labels
@@ -69,7 +69,7 @@ def test_completion_local_identifiers():
         "    cust"
     )
     # Cursor after 'cust' on line 2 (0-indexed)
-    completions = PythonProcessor.get_completions(code, 2, 8)
+    completions = get_editor_completions(code, 2, 8)
     labels = [c["label"] for c in completions]
     
     assert "custom_my_function" in labels
@@ -78,7 +78,7 @@ def test_completion_local_identifiers():
 
 def test_completion_empty_prefix():
     code = "   "
-    completions = PythonProcessor.get_completions(code, 0, 3)
+    completions = get_editor_completions(code, 0, 3)
     labels = [c["label"] for c in completions]
     
     # When no prefix, all candidates should be returned

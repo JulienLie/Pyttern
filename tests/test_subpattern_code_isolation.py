@@ -2,8 +2,11 @@
 import pytest
 from pathlib import Path
 from pyttern.language_processors.languages import Languages
-from pyttern.subpattern.subpattern_parser import parse_subpattern_from_file, parse_subpattern_from_string
 from pyttern.subpattern.SubPattern import BaseSubPattern
+from pyttern.subpattern.subpattern_parser import (
+    parse_subpattern_from_file,
+    parse_subpattern_from_string,
+)
 
 def test_subpattern_code_isolation():
     """Test that multiple subpatterns in the same file have isolated code attributes."""

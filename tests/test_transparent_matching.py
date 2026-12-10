@@ -5,14 +5,7 @@ import pytest
 
 from pyttern.language_processors.languages import Languages
 from pyttern.pattern.compiler import PatternCompiler
-from pyttern.subpattern import SubPatternCatalog, loaded_subpatterns
-
-
-@pytest.fixture(autouse=True)
-def clean_globals():
-    loaded_subpatterns.clear()
-    yield
-    loaded_subpatterns.clear()
+from pyttern.subpattern import SubPatternCatalog
 
 
 class TestTypeAnnotationTransparency:

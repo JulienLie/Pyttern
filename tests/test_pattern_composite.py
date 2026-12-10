@@ -104,13 +104,13 @@ class TestCompositePatternHierarchyAndImmutability:
         p2 = compiler.compile("y = ?b")
 
         and_pat = AndPattern([p1, p2])
-        assert and_pat.processor is p1.processor
+        assert and_pat.language == p1.language
 
         nested = OrPattern([and_pat])
-        assert nested.processor is p1.processor
+        assert nested.language == p1.language
 
         empty_pat = AndPattern()
-        assert empty_pat.processor is None
+        assert empty_pat.language == Languages.PYTHON
 
 
 class TestAndPatternExecution:
@@ -148,9 +148,7 @@ class TestAndPatternExecution:
         p2 = compiler.compile("y = ?b")
 
         and_pat = AndPattern([p1, p2])
-        cst = compiler.processor.generate_tree_from_code("x = 1\ny = 2\n")
-
-        result = and_pat.matches(cst)
+        result = and_pat.matches("x = 1\ny = 2\n")
         assert bool(result) is True
         assert result.matched is True
 

@@ -1,277 +1,258 @@
-"""Subpattern definitions, compilation contexts, and registry."""
+"""Subpattern definitions, call contexts, and TreeArena body/variable transformation helpers."""
+
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from enum import Enum
+from typing import Any
 
-from antlr4 import RuleContext
-from antlr4.tree.Tree import ParseTree, Tree
-from loguru import logger
-
-from pyttern.antlr.python import Python3Parser
-from pyttern.simulator.pda.transition import CallTransition, Transition
-from ..simulator.pda import PDA
+from ..simulator.pda.PDA import PDA
+from ..simulator.pda.transition import CallTransition, Transition
+from ..treesitter.tree_arena import NodeId, TreeArena
 
 
-@dataclass(frozen=True)
-class SubPatternCallContext:
-    """Context information provided when invoking a subpattern during compilation.
-
-    Attributes:
-        ast_ctx: Expected target AST rule context type or instance.
-        body: Optional body node or statements associated with the call context.
-        args: List of argument names passed to the call.
-        call_id: Unique invocation identifier for transformation isolation.
-    """
-
-    ast_ctx: Any
-    body: Any = None
-    args: list[str] | None = None
-    call_id: int | None = None
+class SubPatternKind(Enum):
+    AND = "AND"
+    OR = "OR"
+    NOT = "NOT"
 
 
-def clone_tree(node: Any, parent: Any = None) -> Any:
-    """Deep clone an ANTLR parse tree node hierarchy."""
-    import copy
-    from antlr4.tree.Tree import TerminalNodeImpl
-
-    if isinstance(node, TerminalNodeImpl):
-        sym = node.getSymbol()
-        cloned_sym = copy.copy(sym) if sym is not None else None
-        new_node = TerminalNodeImpl(cloned_sym)
-        new_node.parentCtx = parent
-        return new_node
-    cls = node.__class__
-    new_node = cls.__new__(cls)
-    new_node.parentCtx = parent
-    new_node.invokingState = getattr(node, "invokingState", -1)
-    for k, v in node.__dict__.items():
-        if k not in ("parentCtx", "children", "invokingState"):
-            if k in ("start", "stop") and v is not None:
-                setattr(new_node, k, copy.copy(v))
-            else:
-                setattr(new_node, k, v)
-    if hasattr(node, "children") and node.children is not None:
-        new_node.children = [clone_tree(c, parent=new_node) for c in node.children]
-    else:
-        new_node.children = []
-    return new_node
-
-
-def rename_vars_in_tree(node: Any, var_map: dict[str, str]) -> None:
-    """Rename variable wildcard nodes in-place according to var_map."""
-    if not var_map:
-        return
-    if isinstance(node, Python3Parser.Var_wildcardContext):
-        name_node = node.NAME()
-        if name_node is not None:
-            old_name = name_node.getText()
-            if old_name in var_map:
-                name_node.getSymbol().text = var_map[old_name]
-    if hasattr(node, "children") and node.children:
-        for c in node.children:
-            rename_vars_in_tree(c, var_map)
-
-
-def isolate_internal_wildcards(tree: Any, formal_params: set[str], body_var: str | None, call_id: int | str) -> None:
-    if isinstance(tree, Python3Parser.Var_wildcardContext):
-        name_node = tree.NAME()
-        if name_node is not None:
-            var_name = name_node.getText()
-            if var_name not in formal_params and var_name != body_var and not var_name.startswith("__"):
-                name_node.getSymbol().text = f"__{var_name}_{call_id}"
-    if hasattr(tree, "children") and tree.children:
-        for c in tree.children:
-            isolate_internal_wildcards(c, formal_params, body_var, call_id)
-
-
-def extract_body_stmts(body_block: Any) -> list[Any]:
-    """Extract statement list from a block context node."""
-    if body_block is None:
-        return []
-    stmts: list[Any] = []
-    for child in getattr(body_block, "children", []):
-        if isinstance(child, Python3Parser.StmtContext):
-            stmts.append(child)
-        elif isinstance(child, Python3Parser.Simple_stmtsContext):
-            stmt_ctx = Python3Parser.StmtContext(parser=None, parent=None, invokingState=-1)
-            stmt_ctx.children = [child]
-            child.parentCtx = stmt_ctx
-            stmts.append(stmt_ctx)
-    return stmts
-
-
-def is_body_var_stmt(stmt: Any, body_var: str) -> bool:
-    """Check if a statement represents a body wildcard placeholder (?body_var)."""
-    if not isinstance(stmt, Python3Parser.StmtContext):
-        return False
-    text = stmt.getText().strip().replace("?", "").replace(";", "").replace("\n", "")
-    return text == body_var
-
-
-def substitute_body(tree: Any, body_stmts: list[Any], body_var: str, var_map: dict[str, str] | None = None) -> bool:
-    """Substitute body placeholder statements in a tree with the caller body statements."""
-    substituted = False
-    if isinstance(tree, Python3Parser.BlockContext):
-        new_children = []
-        for child in getattr(tree, "children", []):
-            if is_body_var_stmt(child, body_var):
-                substituted = True
-                for b_stmt in body_stmts:
-                    b_cloned = clone_tree(b_stmt, parent=tree)
-                    if var_map:
-                        rename_vars_in_tree(b_cloned, var_map)
-                    new_children.append(b_cloned)
-            else:
-                new_children.append(child)
-        tree.children = new_children
-
-    if hasattr(tree, "children") and tree.children:
-        for child in tree.children:
-            if substitute_body(child, body_stmts, body_var, var_map):
-                substituted = True
-    return substituted
-
-
-def _adapt_stmt_to_tfpdef(tree: RuleContext) -> RuleContext | None:
-    desc: Any = tree
-    while desc and not isinstance(desc, Python3Parser.Expr_stmtContext):
-        children = list(desc.getChildren())
-        if len(children) != 1:
-            break
-        desc = children[0]
-
-    if desc and isinstance(desc, Python3Parser.Expr_stmtContext):
-        target_name = desc.getChild(0)
-        while target_name.getChildCount() == 1:
-            target_name = target_name.getChild(0)
-
-        if desc.getChildCount() > 1:
-            annassign = desc.getChild(1)
-            type_expr = annassign.getChild(0)
-            tfpdef = Python3Parser.TfpdefContext(None, parent=None, invokingState=-1)
-            tfpdef.children = [target_name, type_expr]
-            target_name.parentCtx = tfpdef
-            type_expr.parentCtx = tfpdef
-            return tfpdef
-        else:
-            tfpdef = Python3Parser.TfpdefContext(None, parent=None, invokingState=-1)
-            tfpdef.children = [target_name]
-            target_name.parentCtx = tfpdef
-            return tfpdef
-    return None
-
-
-def prune(tree: RuleContext, ctx: RuleContext | None) -> Any:
-    from ..language_processors.python_processor import PythonProcessor
-    return PythonProcessor().prune_subpattern_tree(tree, ctx)
-
-
-@dataclass
-class BaseSubPattern(ABC):
-    """
-    Represents a subpattern with a name, arguments, and transformations.
-
-    Attributes:
-        name (str): The name of the subpattern.
-        args (dict[str, Tree | None]): A dictionary of argument names and their default values.
-        transformations (dict): A dictionary of transformations associated with the subpattern.
-    """
+@dataclass(slots=True)
+class SubPatternArg:
+    """Formal argument declaration in a subpattern header (`?arg` or `?arg = default`)."""
 
     name: str
-    args: dict[str, Tree | None]
-    args_order: list[str]
-    code: str
-    body_var: str | None = None
-    transformations: dict[str, ParseTree] = field(default_factory=dict)
+    has_default: bool = False
 
-    def add_transformation(self, name: str, transformation: ParseTree) -> None:
-        """
-        Adds a transformation to the subpattern.
 
-        :param name: The name of the transformation.
-        :param transformation: The transformation parse tree.
-        """
-        self.transformations[name] = transformation
+@dataclass(slots=True)
+class SubPatternCallContext:
+    """Context passed when compiling a subpattern at a call site."""
 
-    def compile(self, context: SubPatternCallContext) -> dict[str, PDA]:
-        """Compile all transformation branches into pushdown automata (PDAs)."""
-        from ..language_processors.python_processor import PythonProcessor
-        return PythonProcessor().compile_subpattern(self, context)
+    ast_ctx_kind: str = "stmt"
+    is_statement_site: bool = True
+    is_parameter_site: bool = False
+    body_stmts: list[TreeArena] | None = None
+    args: list[str] = field(default_factory=list)
+    call_id: int | None = None
 
     @property
-    @abstractmethod
-    def type(self) -> Literal["AND", "OR", "NOT"]:
-        """Return the subpattern logical composition operator ('AND', 'OR', or 'NOT')."""
-        pass
+    def ast_ctx(self) -> str:
+        return self.ast_ctx_kind
 
-    def generate_pda(
+    @property
+    def body(self) -> list[TreeArena] | None:
+        return self.body_stmts
+
+
+class BaseSubPattern:
+    """A parsed subpattern definition (from a `.myt` file or string)."""
+
+    kind: SubPatternKind = SubPatternKind.AND
+
+    def __init__(
+        self,
+        name: str,
+        args: list[SubPatternArg] | dict[str, Any] | None = None,
+        transformations: dict[str, TreeArena] | None = None,
+        code: str = "",
+        body_var: str | None = None,
+        kind: SubPatternKind | None = None,
+    ) -> None:
+        self.name: str = name
+        if kind is not None:
+            self.kind = kind
+        if isinstance(args, dict):
+            self.args: list[SubPatternArg] = [
+                SubPatternArg(name=k, has_default=(v is not None)) for k, v in args.items()
+            ]
+        elif args is not None:
+            self.args = list(args)
+        else:
+            self.args = []
+        self.args_order: list[str] = [a.name for a in self.args]
+        self.transformations: dict[str, TreeArena] = (
+            dict(transformations) if transformations is not None else {}
+        )
+        self.code: str = code
+        self.body_var: str | None = body_var
+
+    @property
+    def type(self) -> str:
+        return self.kind.value
+
+    def get_operator(self) -> str:
+        return self.kind.value
+
+    def check_args_count(self, provided_args: list[str]) -> None:
+        required = sum(1 for a in self.args if not a.has_default)
+        if len(provided_args) < required:
+            raise ValueError(
+                f"Subpattern {self.name} requires at least {required} arguments, "
+                f"but got {len(provided_args)}"
+            )
+
+    def generate_pda_call(
         self,
         pda: PDA,
         args: list[str],
         starting_state: int,
-        context_type: Any = None,
+        context_type: str | None = None,
         call_id: int | None = None,
     ) -> int:
-        """
-        Generates the transition needed for this subpattern in the pda @pda using the argument names from @args
-        """
-        self.check_args_nbr(args)
+        self.check_args_count(args)
         next_state = pda.new_state()
-        subpattern_name = self.name
-
-        logger.trace(f"Adding transition for {self.type} subpattern {subpattern_name} (call_id={call_id})")
-        transition = Transition(
-            starting_state,
-            "",
-            CallTransition(subpattern_name, args, context_type=context_type, call_id=call_id),
-            [],
-            next_state,
-            "",
+        pda.add_transition(
+            Transition(
+                starting_state,
+                [],
+                CallTransition(
+                    subpattern_name=self.name,
+                    args=list(args),
+                    context_type=context_type,
+                    call_id=call_id,
+                ),
+                [],
+                next_state,
+                [],
+            )
         )
-        pda.add_transition(transition)
-
         return next_state
 
-    def check_args_nbr(self, args_names: list[str]) -> None:
-        """Validate that the required number of non-optional arguments are supplied.
-
-        Args:
-            args_names: List of provided argument names.
-
-        Raises:
-            ValueError: If fewer arguments are supplied than required.
-        """
-        n_args_req = sum(1 for key in self.args if self.args[key] is None)
-        if len(args_names) < n_args_req:
-            logger.error(
-                f"Subpattern {self.name} requires at least {n_args_req} arguments, but got {len(args_names)}"
-            )
-            raise ValueError(
-                f"Subpattern {self.name} requires at least {n_args_req} arguments, but got {len(args_names)}"
-            )
+    def __repr__(self) -> str:
+        return f"{self.__class__.__name__}(name={self.name!r}, args={self.args_order!r})"
 
 
-@dataclass
-class OrSubPattern(BaseSubPattern):
-    @property
-    def type(self) -> Literal["OR"]:
-        return "OR"
-
-
-@dataclass
 class AndSubPattern(BaseSubPattern):
-    @property
-    def type(self) -> Literal["AND"]:
-        return "AND"
+    kind: SubPatternKind = SubPatternKind.AND
 
 
-@dataclass
+class OrSubPattern(BaseSubPattern):
+    kind: SubPatternKind = SubPatternKind.OR
+
+
 class NotSubPattern(BaseSubPattern):
-    @property
-    def type(self) -> Literal["NOT"]:
-        return "NOT"
+    kind: SubPatternKind = SubPatternKind.NOT
 
 
-loaded_subpatterns: dict[str, BaseSubPattern] = {}
+def is_body_var_stmt(arena: TreeArena, stmt_id: NodeId, body_var: str) -> bool:
+    """Return True if `stmt_id` in `arena` represents a placeholder `?body_var` statement."""
+    nodes = arena.nodes
+    curr = stmt_id
+    while True:
+        n = nodes[curr]
+        if n.kind == "var_wildcard":
+            raw = n.text.strip()
+            name = raw[1:].strip() if raw.startswith("?") else raw
+            return name == body_var
+        if len(n.children) == 1:
+            curr = n.children[0]
+        else:
+            return False
+
+
+def substitute_body(
+    arena: TreeArena, node_id: NodeId, body_stmts: list[TreeArena], body_var: str
+) -> bool:
+    """Substitute `?body_var` statements inside `arena` with clones of `body_stmts`."""
+    nodes = arena.nodes
+    substituted = False
+
+    if nodes[node_id].kind == "block":
+        old_children = list(nodes[node_id].children)
+        new_children: list[NodeId] = []
+        for child_id in old_children:
+            if is_body_var_stmt(arena, child_id, body_var):
+                substituted = True
+                for stmt_arena in body_stmts:
+                    cloned_id = arena.clone_subtree_from(stmt_arena, stmt_arena.root)
+                    nodes[cloned_id].parent = node_id
+                    new_children.append(cloned_id)
+            else:
+                new_children.append(child_id)
+        nodes[node_id].children = new_children
+
+    for cid in list(nodes[node_id].children):
+        if substitute_body(arena, cid, body_stmts, body_var):
+            substituted = True
+    return substituted
+
+
+def prepare_transformation_tree(
+    subpattern: BaseSubPattern,
+    trans_arena: TreeArena,
+    context: SubPatternCallContext,
+) -> TreeArena:
+    """Prepare a transformation branch `TreeArena` for a specific call site."""
+    arena = trans_arena.clone()
+
+    if subpattern.body_var is not None:
+        if context.body_stmts is None:
+            raise ValueError(
+                f"Subpattern '{subpattern.name}' requires a body wildcard '(?{subpattern.body_var})', "
+                "but no body was provided at call site."
+            )
+        formal_params = set(subpattern.args_order)
+        call_id = context.call_id if context.call_id is not None else 0
+        arena.isolate_internal_wildcards(arena.root, formal_params, subpattern.body_var, call_id)
+
+        param_to_arg: dict[str, str] = {}
+        for caller_arg, formal_param in zip(context.args, subpattern.args_order):
+            if caller_arg != formal_param:
+                param_to_arg[formal_param] = caller_arg
+        if param_to_arg:
+            arena.rename_vars(arena.root, param_to_arg)
+
+        if context.body_stmts:
+            if is_body_var_stmt(arena, arena.root, subpattern.body_var) and len(context.body_stmts) == 1:
+                arena = context.body_stmts[0].clone()
+            else:
+                substitute_body(arena, arena.root, context.body_stmts, subpattern.body_var)
+    elif context.body_stmts is not None:
+        raise ValueError(
+            f"Subpattern '{subpattern.name}' does not accept a body, but a body was provided."
+        )
+
+    if context.is_parameter_site:
+        root_node = arena.nodes[arena.root]
+        if root_node.kind == "expression_statement" and len(root_node.children) == 1:
+            arena = arena.extract_subtree_arena(root_node.children[0])
+            root_node = arena.nodes[arena.root]
+        if root_node.kind == "assignment":
+            has_type = any(
+                arena.nodes[cid].field_name == "type" or arena.nodes[cid].kind == "type"
+                for cid in root_node.children
+            )
+            if has_type:
+                root_node.kind = "typed_parameter"
+                root_node.children = [
+                    cid
+                    for cid in root_node.children
+                    if arena.nodes[cid].field_name in ("left", "type")
+                    or arena.nodes[cid].kind == "type"
+                ]
+            elif root_node.children:
+                arena = arena.extract_subtree_arena(root_node.children[0])
+    elif (
+        not context.is_statement_site
+        and arena.nodes[arena.root].kind == "expression_statement"
+        and len(arena.nodes[arena.root].children) == 1
+    ):
+        arena = arena.extract_subtree_arena(arena.nodes[arena.root].children[0])
+
+    arena.recompute_sibling_indices(arena.root)
+    return arena
+
+
+__all__ = [
+    "AndSubPattern",
+    "BaseSubPattern",
+    "NotSubPattern",
+    "OrSubPattern",
+    "SubPatternArg",
+    "SubPatternCallContext",
+    "SubPatternKind",
+    "is_body_var_stmt",
+    "prepare_transformation_tree",
+    "substitute_body",
+]

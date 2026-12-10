@@ -33,6 +33,7 @@ class PytternMatcher:
         match_details: bool = False,
         stop_at_first: bool | None = None,
         catalog: SubPatternCatalog | None = None,
+        prune_type_annotations: bool | None = None,
     ) -> None:
         """Initialize the matcher coordinator.
 
@@ -40,8 +41,11 @@ class PytternMatcher:
             match_details: If True, returns detailed match records and bindings.
             stop_at_first: If True, stops simulation immediately on first match.
             catalog: Optional subpattern catalog to use.
+            prune_type_annotations: Controls Python type annotation handling
+                (None for lossless transparent matching, True to prune, False for strict).
         """
         self.match_details = match_details
+        self.prune_type_annotations: bool | None = prune_type_annotations
         if not match_details:
             self.stop_at_first = True
         else:
@@ -87,7 +91,11 @@ class PytternMatcher:
             bool | tuple[bool, MatchResult]: Match result or tuple of (matched, MatchResult).
         """
         logger.info(f"Starting match for pattern '{pattern_path}' on code '{code_path}' with language '{lang}'")
-        compiler = PatternCompiler(language=lang, catalog=self.catalog)
+        compiler = PatternCompiler(
+            language=lang,
+            catalog=self.catalog,
+            prune_type_annotations=self.prune_type_annotations,
+        )
         compiled_pattern = compiler.compile(pattern_path)
 
         match_result = compiled_pattern.matches(code_path, stop_at_first=self.stop_at_first)
@@ -162,6 +170,7 @@ def match_files(
     match_details: bool = False,
     stop_at_first: bool = True,
     catalog: SubPatternCatalog | None = None,
+    prune_type_annotations: bool | None = None,
 ) -> bool | tuple[bool, MatchSet]:
     """Helper function to execute pattern matching against files on disk.
 
@@ -190,7 +199,12 @@ def match_files(
         if pattern_lang is None:
             raise ValueError(f"Could not determine language for pattern '{pattern_path}' or code '{code_path}'.")
         lang = pattern_lang
-    matcher = PytternMatcher(match_details, stop_at_first, catalog=catalog)
+    matcher = PytternMatcher(
+        match_details,
+        stop_at_first,
+        catalog=catalog,
+        prune_type_annotations=prune_type_annotations,
+    )
     if match_details:
         match_out = matcher.match(pattern_path, code_path, lang)
         if isinstance(match_out, tuple):

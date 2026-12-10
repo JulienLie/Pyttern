@@ -6,13 +6,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from antlr4.ParserRuleContext import ParserRuleContext
-from antlr4.tree.Tree import Tree
-
 from pyttern.language_processors.base_processor_interface import BaseProcessor
+from pyttern.language_processors.languages import Languages
 from pyttern.pattern.result import MatchResult
 from pyttern.simulator.Matcher import Matcher
 from pyttern.subpattern.catalog import SubPatternCatalog
+from pyttern.treesitter.tree_arena import TreeArena
 
 
 @dataclass(frozen=True)
@@ -30,12 +29,22 @@ class CompiledPattern(ABC):
         """
         pass
 
+    @property
+    def language(self) -> Languages:
+        """The `Languages` enum associated with this pattern (defaults to PYTHON)."""
+        from pyttern.language_processors.java_processor import JavaProcessor
+
+        proc = self.processor
+        if isinstance(proc, JavaProcessor):
+            return Languages.JAVA
+        return Languages.PYTHON
+
     def _resolve_target(self, target: Any) -> Any:
         """
         Normalizes target code into a pre-parsed syntax tree using the pattern's processor.
         If no processor is available, returns target as-is.
         """
-        if isinstance(target, (ParserRuleContext, Tree)):
+        if isinstance(target, TreeArena):
             return target
 
         processor = self.processor

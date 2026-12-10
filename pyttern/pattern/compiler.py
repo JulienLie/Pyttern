@@ -25,6 +25,7 @@ class PatternCompiler:
         self,
         language: Languages | str | BaseProcessor,
         catalog: SubPatternCatalog | None = None,
+        prune_type_annotations: bool | None = None,
     ) -> None:
         self.language: Languages | None
         if isinstance(language, BaseProcessor):
@@ -37,7 +38,11 @@ class PatternCompiler:
                 self.language = None
         elif isinstance(language, Languages):
             self.language = language
-            self.processor = get_processor(language)
+            self.processor = (
+                PythonProcessor(prune_type_annotations=prune_type_annotations)
+                if language == Languages.PYTHON
+                else get_processor(language)
+            )
         elif isinstance(language, str):
             try:
                 self.language = Languages(language.lower())
@@ -46,7 +51,11 @@ class PatternCompiler:
                     self.language = Languages[language.upper()]
                 except KeyError:
                     raise ValueError(f"Unsupported language: {language}")
-            self.processor = get_processor(self.language)
+            self.processor = (
+                PythonProcessor(prune_type_annotations=prune_type_annotations)
+                if self.language == Languages.PYTHON
+                else get_processor(self.language)
+            )
         else:
             raise ValueError(f"Unsupported language: {language}")
 

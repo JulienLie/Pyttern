@@ -1,476 +1,311 @@
-"""Subpattern simulation operators and evaluation functions."""
+"""Subpattern simulation operators (`AND`, `OR`, `NOT`) and call evaluation over `TreeArena`."""
+
 from __future__ import annotations
 
-from collections.abc import Mapping
-import itertools
-from typing import Any, Literal
+from typing import TYPE_CHECKING
 
-from antlr4 import ParserRuleContext, RuleContext
-from antlr4.tree.Tree import Tree
-from loguru import logger
-
-from ..antlr.python import Python3Parser
-from ..subpattern.SubPattern import BaseSubPattern
-from ..subpattern.catalog import SubPatternCatalog
-from .Matcher import Matcher
+from ..language_processors.python_processor import PythonProcessor
+from ..subpattern.SubPattern import BaseSubPattern, SubPatternCallContext, SubPatternKind
+from ..treesitter.tree_arena import NodeId, TreeArena
 from .configuration import Environment
+from .Matcher import Matcher
 from .pda.PDA import PDA
+from .pda.transition import CallTransition
+
+if TYPE_CHECKING:
+    from ..subpattern.catalog import SubPatternCatalog
 
 
-def _is_trace_enabled() -> bool:
-    core = getattr(logger, "_core", None)
-    return any(h._levelno <= 5 for h in core.handlers.values()) if core and hasattr(core, "handlers") else False
+def get_siblings(tree: TreeArena, node_id: NodeId) -> list[NodeId]:
+    return tree.siblings_from(node_id)
 
 
-def _is_debug_enabled() -> bool:
-    core = getattr(logger, "_core", None)
-    return any(h._levelno <= 10 for h in core.handlers.values()) if core and hasattr(core, "handlers") else False
-
-
-def get_siblings(node: RuleContext | Tree) -> list[Any]:
-    """Retrieves the sequence of sibling nodes S(v) starting from the given AST node.
-
-    Args:
-        node (RuleContext | Tree): The current node in the target Concrete Syntax Tree (CST).
-
-    Returns:
-        list[Any]: A list representing the sibling sequence from 'node' to the end of the block.
-    """
-    prec: Any = node
-    parent = getattr(prec, "parentCtx", None)
-    while parent is not None and not isinstance(
-        prec, (Python3Parser.StmtContext, Python3Parser.ExprContext, Python3Parser.TfpdefContext)
-    ):
-        prec = parent
-        parent = getattr(parent, "parentCtx", None)
-    if parent is None:
-        return [prec]
-    children = parent.children if getattr(parent, "children", None) is not None else list(parent.getChildren())
-    node_index = children.index(prec)
-    return children[node_index:]
+def _dedup_ordered(items: list[tuple[Environment, int]]) -> list[tuple[Environment, int]]:
+    return list(dict.fromkeys(items))
 
 
 def search(
-    tau: PDA | dict[str, PDA],
-    siblings: list[Any],
+    tau: PDA,
+    siblings: list[NodeId],
     m_sub: Environment,
-    catalog: SubPatternCatalog | None = None,
-) -> set[tuple[Environment, int]]:
-    """Evaluates transformation automaton against all available starting positions in the sibling slice.
-
-    Args:
-        tau (PDA | dict[str, PDA]): The transformation Pushdown Automaton to execute.
-        siblings (list[Any]): The sequence of sibling nodes S(v).
-        m_sub (Environment): The local variable environment to seed the simulation with.
-        catalog: Optional SubPatternCatalog for resolving nested subpattern calls.
-
-    Returns:
-        set[tuple[Environment, int]]: A set of tuples (Environment, int), where:
-            - Environment: The resulting mapping with newly captured variables.
-            - int: The exact index 'i' in the 'siblings' list where the match was accepted.
-    """
-    results: set[tuple[Environment, int]] = set()
-    debug_enabled = _is_debug_enabled()
-    for i, node in enumerate(siblings):
-        if debug_enabled:
-            logger.debug(f"Searching results in {tau} at {node} with variables: {m_sub}")
-        match_set = Matcher.match(tau, node, False, m_sub, catalog=catalog)
-        for match in match_set.matches:
-            results.add((Environment.from_dict(match.bindings), i))
-    return results
+    catalog: SubPatternCatalog,
+    tree: TreeArena,
+) -> list[tuple[Environment, int]]:
+    results: list[tuple[Environment, int]] = []
+    for i, node_id in enumerate(siblings):
+        match_set = Matcher.match(
+            tau,
+            tree,
+            stop_at_first=False,
+            initial_bindings=m_sub,
+            catalog=catalog,
+            parse_tree_root=node_id,
+            wrap_bindings=False,
+        )
+        for m in match_set.matches:
+            env = (
+                m.bindings
+                if isinstance(m.bindings, Environment)
+                else Environment.from_dict(m.bindings)
+            )
+            results.append((env, i))
+    return _dedup_ordered(results)
 
 
 def eval_base(
-    tau: PDA | dict[str, PDA],
-    siblings: list[Any],
+    tau: PDA,
+    siblings: list[NodeId],
     m_sub: Environment,
-    catalog: SubPatternCatalog | None = None,
-) -> set[tuple[Environment, int]]:
-    """Translates a specific structural match index into a set of universally authorized block sizes.
+    catalog: SubPatternCatalog,
+    tree: TreeArena,
+) -> list[tuple[Environment, int]]:
+    results: list[tuple[Environment, int]] = []
+    p = max(0, len(siblings) - 1)
+    is_stmt = bool(siblings) and tree.is_stmt(siblings[0])
 
-    Args:
-        tau (PDA | dict[str, PDA]): The transformation graph to execute.
-        siblings (list[Any]): The sequence of sibling nodes S(v).
-        m_sub (Environment): The local environment containing bound arguments.
-        catalog: Optional SubPatternCatalog for resolving nested subpattern calls.
-
-    Returns:
-        set[tuple[Environment, int]]: A set of valid configurations (m_out, k) where
-        'k' is any valid block size large enough to encapsulate the structural match.
-    """
-    results: set[tuple[Environment, int]] = set()
-    p = len(siblings)
-
-    is_stmt = len(siblings) > 0 and isinstance(siblings[0], Python3Parser.StmtContext)
-
-    for m_out, i in search(tau, siblings, m_sub, catalog=catalog):
+    for m_out, i in search(tau, siblings, m_sub, catalog, tree):
         start_k = i + 1 if is_stmt else i
         end_k = p + 1 if is_stmt else p
         for k in range(start_k, end_k):
-            results.add((m_out, k))
-
-    return results
-
-
-def NOT_operator(
-    transformations: dict[str, PDA] | list[PDA],
-    siblings: list[Any],
-    m_sub: Environment,
-    p: int,
-    catalog: SubPatternCatalog | None = None,
-) -> set[tuple[Environment, int]]:
-    """Evaluates a Zero-Width Negative Lookahead (NOT), applying Scope-Bounded Negation.
-
-    Args:
-        transformations (dict[str, PDA] | list[PDA]): The forbidden transformation graph(s).
-        siblings (list[Any]): The sequence of sibling nodes S(v).
-        m_sub (Environment): The local environment containing bound arguments.
-        p (int): The maximum index of the sibling sequence (length - 1).
-        catalog: Optional SubPatternCatalog for resolving nested subpattern calls.
-
-    Returns:
-        set[tuple[Environment, int]]: A set of configurations (m_sub, k) authorizing
-        all block sizes 'k' strictly prior to the first occurrence of the forbidden node.
-    """
-    results: set[tuple[Environment, int]] = set()
-    trans_list = list(transformations.values()) if isinstance(transformations, dict) else transformations
-    all_matches: set[tuple[Environment, int]] = set()
-    for tau in trans_list:
-        all_matches.update(search(tau, siblings, m_sub, catalog=catalog))
-
-    if all_matches:
-        k_limit = min(i for _, i in all_matches)
-    else:
-        k_limit = p + 1
-
-    for k in range(0, k_limit):
-        results.add((m_sub, k))
-
-    return results
+            results.append((m_out, k))
+    return _dedup_ordered(results)
 
 
-def _tau_calls_not(tau: Any, catalog: SubPatternCatalog | None = None) -> bool:
-    """Checks whether a transformation PDA directly invokes a NOT subpattern."""
-    if hasattr(tau, "_calls_not") and tau._calls_not is not None:
-        return tau._calls_not
-
-    from .pda.transition import CallTransition
-
-    if isinstance(tau, dict):
-        tau = tau.get("__main__", next(iter(tau.values()))) if len(tau) > 0 else None
-    if tau is None or not hasattr(tau, "states"):
-        return False
-    res = False
-    for s in tau.states:
-        for tr in tau.get_transitions(s):
-            if isinstance(tr.A, CallTransition):
-                called = catalog.get(tr.A.subpattern_name) if catalog is not None else None
-                if called is None:
-                    from ..subpattern.SubPattern import loaded_subpatterns
-
-                    called = loaded_subpatterns.get(tr.A.subpattern_name)
-                if called and getattr(called, "type", None) == "NOT":
-                    res = True
-                    break
-        if res:
-            break
-    tau._calls_not = res
-    return res
-
-
-def OR_operator(
+def not_operator(
     transformations: dict[str, PDA],
-    siblings: list[Any],
+    siblings: list[NodeId],
     m_sub: Environment,
     p: int,
-    catalog: SubPatternCatalog | None = None,
-) -> set[tuple[Environment, int]]:
-    """Evaluates an Existential Union (OR) across multiple structural transformations.
+    catalog: SubPatternCatalog,
+    tree: TreeArena,
+) -> list[tuple[Environment, int]]:
+    all_matches: list[tuple[Environment, int]] = []
+    for tau in transformations.values():
+        all_matches.extend(search(tau, siblings, m_sub, catalog, tree))
 
-    Args:
-        transformations (dict[str, PDA]): The transformation graphs representing the OR branches.
-        siblings (list[Any]): The sequence of sibling nodes S(v).
-        m_sub (Environment): The local environment containing bound arguments.
-        p (int): The maximum index of the sibling sequence.
-        catalog: Optional SubPatternCatalog for resolving nested subpattern calls.
+    k_limit = min((i for _, i in all_matches), default=p + 1)
+    return [(m_sub, k) for k in range(0, k_limit)]
 
-    Returns:
-        set[tuple[Environment, int]]: The pure set union of all base evaluations.
-    """
-    results: set[tuple[Environment, int]] = set()
-    is_stmt = len(siblings) > 0 and isinstance(siblings[0], Python3Parser.StmtContext)
-    trace_enabled = _is_trace_enabled()
-    for trans_name, tau in transformations.items():
-        if trace_enabled:
-            logger.trace(f"Computing OR for branch '{trans_name}'")
-        if _tau_calls_not(tau, catalog=catalog):
-            if trace_enabled:
-                logger.trace(f"Branch '{trans_name}' contains NOT call; anchoring match at siblings[0]")
-            if len(siblings) > 0:
-                match_set = Matcher.match(tau, siblings[0], False, m_sub, catalog=catalog)
-                for match in match_set.matches:
-                    m_out = Environment.from_dict(match.bindings)
-                    start_k = 1 if is_stmt else 0
-                    end_k = p + 1 if is_stmt else p
+
+def tau_calls_not(tau: PDA, catalog: SubPatternCatalog) -> bool:
+    if tau._calls_not is not None:
+        return tau._calls_not
+    for transitions in tau.transitions.values():
+        for tr in transitions:
+            if isinstance(tr.A, CallTransition):
+                called = catalog.get(tr.A.subpattern_name)
+                if called is not None and called.kind == SubPatternKind.NOT:
+                    tau._calls_not = True
+                    return True
+    tau._calls_not = False
+    return False
+
+
+def or_operator(
+    transformations: dict[str, PDA],
+    siblings: list[NodeId],
+    m_sub: Environment,
+    p: int,
+    catalog: SubPatternCatalog,
+    tree: TreeArena,
+) -> list[tuple[Environment, int]]:
+    results: list[tuple[Environment, int]] = []
+    is_stmt = bool(siblings) and tree.is_stmt(siblings[0])
+
+    for tau in transformations.values():
+        if tau_calls_not(tau, catalog):
+            if siblings:
+                match_set = Matcher.match(
+                    tau,
+                    tree,
+                    stop_at_first=False,
+                    initial_bindings=m_sub,
+                    catalog=catalog,
+                    parse_tree_root=siblings[0],
+                    wrap_bindings=False,
+                )
+                start_k = 1 if is_stmt else 0
+                end_k = p + 1 if is_stmt else p
+                for m in match_set.matches:
+                    env = (
+                        m.bindings
+                        if isinstance(m.bindings, Environment)
+                        else Environment.from_dict(m.bindings)
+                    )
                     for k in range(start_k, end_k):
-                        results.add((m_out, k))
+                        results.append((env, k))
         else:
-            if trace_enabled:
-                logger.trace(f"Branch '{trans_name}' evaluating across sibling sequence")
-            results.update(eval_base(tau, siblings, m_sub, catalog=catalog))
-
-    return results
+            results.extend(eval_base(tau, siblings, m_sub, catalog, tree))
+    return _dedup_ordered(results)
 
 
-def AND_operator(
-    transformations: dict[str, PDA] | list[PDA],
-    siblings: list[Any],
-    m_sub: Environment,
+def _cartesian_and(
+    lists: list[list[tuple[Environment, int]]],
+    depth: int,
+    combo: list[tuple[Environment, int]],
     p: int,
-    catalog: SubPatternCatalog | None = None,
-) -> set[tuple[Environment, int]]:
-    """Evaluates a Universal Intersection (AND) with incremental branch pruning.
-
-    Args:
-        transformations (dict[str, PDA] | list[PDA]): The transformation graphs required to match concurrently.
-        siblings (list[Any]): The sequence of sibling nodes S(v).
-        m_sub (Environment): The local environment containing bound arguments.
-        p (int): The maximum index of the sibling sequence.
-        catalog: Optional SubPatternCatalog for resolving nested subpattern calls.
-
-    Returns:
-        set[tuple[Environment, int]]: A set of valid configurations (m_merged, k) representing
-        the set intersection over valid block sizes 'k' and the set union over environment mappings.
-    """
-    results: set[tuple[Environment, int]] = set()
-    trans_list = list(transformations.values()) if isinstance(transformations, dict) else transformations
-    all_matches = [search(tau, siblings, m_sub, catalog=catalog) for tau in trans_list]
-
-    for combo in itertools.product(*all_matches):
-        envs, indices = zip(*combo)
-        conflict = False
-        for idx1 in range(len(indices)):
-            for idx2 in range(idx1 + 1, len(indices)):
-                if indices[idx1] == indices[idx2]:
-                    e1, e2 = envs[idx1], envs[idx2]
-                    for k1, v1 in e1.items():
+    is_stmt: bool,
+    tree: TreeArena,
+    results: list[tuple[Environment, int]],
+) -> None:
+    if depth == len(lists):
+        n_combo = len(combo)
+        for a in range(n_combo):
+            env_a, idx_a = combo[a]
+            for b in range(a + 1, n_combo):
+                env_b, idx_b = combo[b]
+                if idx_a == idx_b:
+                    for k1, v1 in env_a.mapping.items():
                         if v1 is None:
                             continue
-                        for k2, v2 in e2.items():
+                        for k2, v2 in env_b.mapping.items():
                             if v2 is None:
                                 continue
-                            if k1 != k2 and (v1 is v2 or (isinstance(v1, ParserRuleContext) and v1 == v2)):
-                                conflict = True
-                                break
-                        if conflict:
-                            break
-                if conflict:
-                    break
-        if conflict:
-            continue
-        merged_env: Environment | None = Environment.empty()
-        for env in envs:
-            if merged_env is None:
-                break
-            merged_env = merged_env.merge(env)
-        if merged_env is None:
-            continue
-        max_idx = max(indices)
-        for k in range(max_idx, p + 1):
-            results.add((merged_env, k))
-    return results
+                            if k1 != k2 and v1 == v2:
+                                return
+
+        merged = Environment.empty()
+        for env, _ in combo:
+            next_env = merged.merge(env, tree=tree)
+            if next_env is None:
+                return
+            merged = next_env
+
+        max_idx = max((idx for _, idx in combo), default=0)
+        start_k = max_idx + 1 if is_stmt else max_idx
+        for k in range(start_k, p + 1):
+            results.append((merged, k))
+        return
+
+    for item in lists[depth]:
+        combo.append(item)
+        _cartesian_and(lists, depth + 1, combo, p, is_stmt, tree, results)
+        combo.pop()
+
+
+def and_operator(
+    transformations: dict[str, PDA],
+    siblings: list[NodeId],
+    m_sub: Environment,
+    p: int,
+    catalog: SubPatternCatalog,
+    tree: TreeArena,
+) -> list[tuple[Environment, int]]:
+    results: list[tuple[Environment, int]] = []
+    is_stmt = bool(siblings) and tree.is_stmt(siblings[0])
+    all_matches: list[list[tuple[Environment, int]]] = [
+        search(tau, siblings, m_sub, catalog, tree) for tau in transformations.values()
+    ]
+    if not all_matches or any(not m for m in all_matches):
+        return results
+
+    combo: list[tuple[Environment, int]] = []
+    _cartesian_and(all_matches, 0, combo, p, is_stmt, tree, results)
+    return _dedup_ordered(results)
 
 
 def eval_operator(
-    op: Literal["AND", "OR", "NOT"] | str,
+    op: SubPatternKind,
     transformations: dict[str, PDA],
-    node: Any,
+    tree: TreeArena,
+    node_id: NodeId,
     m_sub: Environment,
-    catalog: SubPatternCatalog | None = None,
-) -> set[tuple[Environment, int]]:
-    """Evaluates a logical subpattern operator over the sibling context of an AST node.
-
-    Args:
-        op (Literal["AND", "OR", "NOT"] | str): The subpattern logical composition operator.
-        transformations (dict[str, PDA]): Named Pushdown Automata corresponding to the transformation branches.
-        node: The active root node in the target Concrete Syntax Tree (CST).
-        m_sub (Environment): The current local variable environment.
-        catalog: Optional SubPatternCatalog for resolving nested subpattern calls.
-
-    Returns:
-        set[tuple[Environment, int]]: A set of resulting configurations (m_out, k).
-    """
-    siblings = get_siblings(node)
-    p = len(siblings) - 1
-
-    if op == "OR":
-        return OR_operator(transformations, siblings, m_sub, p, catalog=catalog)
-    elif op == "AND":
-        return AND_operator(transformations, siblings, m_sub, p, catalog=catalog)
-    elif op == "NOT":
-        return NOT_operator(transformations, siblings, m_sub, p, catalog=catalog)
-    else:
-        raise ValueError(f"Unknown subpattern operator: {op}")
-
-
-def mapping(params: list[str], args: list[str]) -> dict[str, str]:
-    """Create the mapping m_(i->j) from parameters to arguments."""
-    if len(params) != len(args):
-        raise ValueError("Parameters and arguments must have the same length")
-    return dict(zip(params, args))
-
-
-def composition(mapping: Mapping[str, str], bindings: Mapping[str, Any] | Environment) -> dict[str, Any]:
-    """The composition of a mapping m_(i->j) with bindings m_j."""
-    result: dict[str, Any] = {}
-    for u, t in mapping.items():
-        if t in bindings:
-            result[u] = bindings[t]
-    return result
-
-
-def join_dicts(m_a: Mapping[str, Any] | Environment, m_b: Mapping[str, Any] | Environment) -> dict[str, Any]:
-    """Performs a non-conflicting overriding join between two dictionaries."""
-    result: dict[str, Any] = dict(m_a)
-    for key, value in m_b.items():
-        if value is not None:
-            result[key] = value
-    return result
+    catalog: SubPatternCatalog,
+) -> list[tuple[Environment, int]]:
+    siblings = get_siblings(tree, node_id)
+    p = max(0, len(siblings) - 1)
+    if op == SubPatternKind.OR:
+        return or_operator(transformations, siblings, m_sub, p, catalog, tree)
+    if op == SubPatternKind.AND:
+        return and_operator(transformations, siblings, m_sub, p, catalog, tree)
+    return not_operator(transformations, siblings, m_sub, p, catalog, tree)
 
 
 def call_subpattern(
     subpattern: BaseSubPattern,
-    current_node: Any,
-    caller_env: Environment | Mapping[str, Any],
+    tree: TreeArena,
+    current_node: NodeId,
+    caller_env: Environment,
     args: list[str],
-    catalog: SubPatternCatalog | None = None,
-    context_type: Any = None,
+    catalog: SubPatternCatalog,
+    context_type: str | None = None,
     call_id: int | None = None,
 ) -> list[tuple[Environment, int]]:
-    """Invokes and evaluates a subpattern at the current AST node context during simulation.
-
-    Args:
-        subpattern (BaseSubPattern): The subpattern instance to invoke.
-        current_node: Active node in the target parse tree.
-        caller_env: Active variable environment in the caller.
-        args (list[str]): Argument variable names passed in the call transition.
-        catalog: Optional SubPatternCatalog for resolving nested subpattern calls.
-        context_type: Target AST context type.
-        call_id: Unique invocation identifier.
-
-    Returns:
-        list[tuple[Environment, int]]: List of valid (merged_environment, sibling_offset) configurations.
-    """
-    env = Environment.from_dict(caller_env)
-
     subpattern_name = subpattern.name
-    op = subpattern.type
-    transformations = None
-    if catalog is not None and call_id is not None:
-        transformations = catalog.get_compiled(subpattern_name, current_node, call_id=call_id)
+    node_kind = tree.nodes[current_node].kind
+    ctx_kind = context_type if context_type is not None else node_kind
 
+    transformations = catalog.get_compiled(subpattern_name, ctx_kind, call_id=call_id)
     if transformations is None:
-        lookup_ctx = context_type if context_type is not None else current_node
-
-        if catalog is not None:
-            from ..language_processors.python_processor import PythonProcessor
-
-            try:
-                transformations = catalog.get_or_compile(subpattern_name, lookup_ctx, PythonProcessor())
-            except (ValueError, TypeError, Exception) as e:
-                if lookup_ctx is not current_node:
-                    try:
-                        transformations = catalog.get_or_compile(subpattern_name, current_node, PythonProcessor())
-                    except (ValueError, TypeError, Exception):
-                        pass
-                if transformations is None:
-                    for (c_name, _), trans in getattr(catalog, "_compiled_cache", {}).items():
-                        if c_name == subpattern_name:
-                            transformations = trans
-                            break
-                if transformations is None:
-                    logger.trace(f"Subpattern {subpattern_name} cannot be compiled: {e}")
-                    return []
-        else:
-            from ..language_processors.python_processor import PythonProcessor
-
-            try:
-                transformations = PythonProcessor().compile_subpattern(subpattern, lookup_ctx)
-            except (ValueError, TypeError, Exception) as e:
-                if lookup_ctx is not current_node:
-                    try:
-                        transformations = PythonProcessor().compile_subpattern(subpattern, current_node)
-                    except (ValueError, TypeError, Exception):
-                        pass
-                if transformations is None:
-                    logger.trace(f"Subpattern {subpattern_name} cannot be compiled: {e}")
-                    return []
+        transformations = catalog.get_compiled(subpattern_name, node_kind, call_id=call_id)
+    if transformations is None:
+        transformations = catalog.find_any_compiled(subpattern_name)
+    if transformations is None:
+        parent_id = tree.parent(current_node)
+        ctx = SubPatternCallContext(
+            ast_ctx_kind=ctx_kind,
+            is_statement_site=tree.is_stmt(current_node),
+            is_parameter_site=parent_id is not None and tree.nodes[parent_id].kind == "parameters",
+            body_stmts=None,
+            args=list(args),
+            call_id=call_id,
+        )
+        processor = PythonProcessor()
+        try:
+            transformations = catalog.get_or_compile(subpattern_name, ctx, processor)
+        except Exception:
+            return []
 
     if subpattern.body_var is not None:
-        sub_dict = dict(env)
+        m_map = dict(caller_env.mapping)
         for arg in args:
-            if arg not in sub_dict:
-                sub_dict[arg] = None
-        m_sub = Environment.from_dict(sub_dict)
+            m_map.setdefault(arg, None)
+        m_sub = Environment.from_dict(m_map)
     else:
-        m_j_to_i = mapping(subpattern.args_order, args)
-        comp = composition(m_j_to_i, env)
-        m_j_epsilon = {u: None for u, _ in subpattern.args.items()}
-        m_sub = Environment.from_dict(join_dicts(m_j_epsilon, comp))
-    if _is_trace_enabled():
-        logger.trace(f"Calling subpattern {subpattern_name} on node {current_node} with bindings {m_sub}")
+        m_map = {u: None for u in subpattern.args_order}
+        for formal, caller_arg in zip(subpattern.args_order, args):
+            bound = caller_env.get(caller_arg)
+            if bound is not None:
+                m_map[formal] = bound
+        m_sub = Environment.from_dict(m_map)
 
-    results = eval_operator(op, transformations, current_node, m_sub, catalog=catalog)
-
-    if len(results) == 0:
-        if _is_trace_enabled():
-            logger.trace(f"subpattern {subpattern_name} did not match")
+    results = eval_operator(subpattern.kind, transformations, tree, current_node, m_sub, catalog)
+    if not results:
         return []
 
     new_envs: list[tuple[Environment, int]] = []
-    debug_enabled = _is_debug_enabled()
     for new_env, k in results:
-        if debug_enabled:
-            pretty_bindings = {
-                var: (
-                    f"{val.__class__.__name__}: {val.getText() if hasattr(val, 'getText') else str(val)}"
-                    if val is not None
-                    else "None"
-                )
-                for var, val in new_env.items()
-            }
-            logger.debug(f"subpattern {subpattern_name} matched with bindings {pretty_bindings} at S({k})")
-
-        new_binding: Environment | None
-        if op == "NOT":
-            new_binding = env
+        if subpattern.kind == SubPatternKind.NOT:
+            merged: Environment | None = caller_env
         elif subpattern.body_var is not None:
-            filtered_env = {k: v for k, v in new_env.items() if not k.startswith("__")}
-            new_binding = env.merge(filtered_env)
+            filtered = {
+                var: val for var, val in new_env.mapping.items() if not var.startswith("__")
+            }
+            merged = caller_env.merge(Environment.from_dict(filtered), tree=tree)
         else:
-            m_i_to_j = mapping(args, subpattern.args_order)
-            comp = composition(m_i_to_j, new_env)
-            for k_var, v_val in new_env.items():
-                if k_var not in subpattern.args:
-                    comp[k_var] = v_val
-            new_binding = env.merge(comp)
-        if new_binding is not None:
-            new_envs.append((new_binding, k))
+            exported: dict[str, object] = {}
+            for caller_arg, formal in zip(args, subpattern.args_order):
+                if formal in new_env.mapping:
+                    exported[caller_arg] = new_env.mapping[formal]
+            for var, val in new_env.mapping.items():
+                if var not in subpattern.args_order:
+                    exported[var] = val
+            merged = caller_env.merge(Environment.from_dict(exported), tree=tree)
+
+        if merged is not None:
+            new_envs.append((merged, k))
 
     return new_envs
 
 
 __all__ = [
-    "get_siblings",
-    "search",
-    "eval_base",
-    "NOT_operator",
-    "OR_operator",
-    "AND_operator",
-    "eval_operator",
-    "mapping",
-    "composition",
-    "join_dicts",
+    "and_operator",
     "call_subpattern",
-    "_tau_calls_not",
+    "eval_base",
+    "eval_operator",
+    "get_siblings",
+    "not_operator",
+    "or_operator",
+    "search",
+    "tau_calls_not",
 ]

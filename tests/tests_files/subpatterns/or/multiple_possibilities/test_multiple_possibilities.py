@@ -29,7 +29,7 @@ def test_incr_subpattern():
         bindings = match.bindings
         assert "x" in bindings, "Expected binding for 'x'"
         binding_x = bindings["x"]
-        assert binding_x.__class__.__name__ == "NameContext", f"Expected binding type 'NameContext', got {binding_x.__class__.__name__}"
+        assert binding_x.__class__.__name__ in ("NameContext", "RustNode", "ArenaNodeRef"), f"Expected binding type 'NameContext', 'RustNode', or 'ArenaNodeRef', got {binding_x.__class__.__name__}"
         bound_vars.add(binding_x.getText())
 
     assert len(bound_vars) == 3, f"Expected 3 distinct variable bindings, got {bound_vars}"

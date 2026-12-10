@@ -26,7 +26,7 @@ def test_unbound_assign(catalog):
     bindings = match.bindings
     assert "x" in bindings, "Expected binding for 'x'"
     binding_x = bindings["x"]
-    assert binding_x.__class__.__name__ == "NameContext", f"Expected binding type 'NameContext', got {binding_x.__class__.__name__}"
+    assert binding_x.__class__.__name__ in ("NameContext", "RustNode", "ArenaNodeRef"), f"Expected binding type 'NameContext', 'RustNode', or 'ArenaNodeRef', got {binding_x.__class__.__name__}"
     assert binding_x.getText() == "a", f"Expected binding text 'a', got {binding_x.getText()}"
 
 
@@ -43,7 +43,7 @@ def test_unbound_use(catalog):
     bindings = match.bindings
     assert "x" in bindings, "Expected binding for 'x'"
     binding_x = bindings["x"]
-    assert binding_x.__class__.__name__ == "TerminalNodeImpl", (f"Expected binding type 'TerminalNodeImpl', "
+    assert binding_x.__class__.__name__ in ("TerminalNodeImpl", "RustNode", "ArenaNodeRef"), (f"Expected binding type 'TerminalNodeImpl', 'RustNode', or 'ArenaNodeRef', "
                                                         f"got {binding_x.__class__.__name__}")
     assert binding_x.getText() == "10", f"Expected binding text '10', got {binding_x.getText()}"
 
@@ -61,5 +61,5 @@ def test_unbound_call(catalog):
     bindings = match.bindings
     assert "x" in bindings, "Expected binding for 'x'"
     binding_x = bindings["x"]
-    assert binding_x.__class__.__name__ == "NameContext", f"Expected binding type 'NameContext', got {binding_x.__class__.__name__}"
+    assert binding_x.__class__.__name__ in ("NameContext", "RustNode", "ArenaNodeRef"), f"Expected binding type 'NameContext', 'RustNode', or 'ArenaNodeRef', got {binding_x.__class__.__name__}"
     assert binding_x.getText() == "print", f"Expected binding text 'print', got {binding_x.getText()}"

@@ -49,12 +49,12 @@ def test_subcall_subpattern_for(catalog):
     bindings = match.bindings
     assert "i" in bindings, f"Expected binding for 'i', found bindings for {bindings.keys()}"
     binding_i = bindings["i"]
-    assert binding_i.__class__.__name__ == "NameContext", f"Expected binding type 'NameContext', got {binding_i.__class__.__name__}"
+    assert binding_i.__class__.__name__ in ("NameContext", "RustNode", "ArenaNodeRef"), f"Expected binding type 'NameContext', 'RustNode', or 'ArenaNodeRef', got {binding_i.__class__.__name__}"
     assert binding_i.getText() == "i", f"Expected binding text 'i', got {binding_i.getText()}"
 
     assert "v" in bindings, f"Expected binding for 'v', found bindings for {bindings.keys()}"
     binding_v = bindings["v"]
-    assert binding_v.__class__.__name__ == "ExprContext", (f"Expected binding type 'TerminalNodeImpl', "
+    assert binding_v.__class__.__name__ in ("ExprContext", "RustNode", "ArenaNodeRef"), (f"Expected binding type 'ExprContext', 'RustNode', or 'ArenaNodeRef', "
                                                            f"got {binding_v.__class__.__name__}")
     assert binding_v.getText() == "10", f"Expected binding text '10', got {binding_v.getText()}"
 
@@ -71,11 +71,11 @@ def test_subcall_subpattern_while(catalog):
     bindings = match.bindings
     assert "i" in bindings, f"Expected binding for 'i', found bindings for {bindings.keys()}"
     binding_i = bindings["i"]
-    assert binding_i.__class__.__name__ == "NameContext", f"Expected binding type 'NameContext', got {binding_i.__class__.__name__}"
+    assert binding_i.__class__.__name__ in ("NameContext", "RustNode", "ArenaNodeRef"), f"Expected binding type 'NameContext', 'RustNode', or 'ArenaNodeRef', got {binding_i.__class__.__name__}"
     assert binding_i.getText() == "i", f"Expected binding text 'i', got {binding_i.getText()}"
 
     assert "v" in bindings, f"Expected binding for 'v', found bindings for {bindings.keys()}"
     binding_v = bindings["v"]
-    assert binding_v.__class__.__name__ == "TerminalNodeImpl", (f"Expected binding type 'TerminalNodeImpl', "
+    assert binding_v.__class__.__name__ in ("TerminalNodeImpl", "RustNode", "ArenaNodeRef"), (f"Expected binding type 'TerminalNodeImpl', 'RustNode', or 'ArenaNodeRef', "
                                                                 f"got {binding_v.__class__.__name__}")
     assert binding_v.getText() == "10", f"Expected binding text '10', got {binding_v.getText()}"

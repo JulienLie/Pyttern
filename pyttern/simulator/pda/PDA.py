@@ -30,7 +30,14 @@ class PDAEncoder(json.JSONEncoder):
                     json_object[elem] = list(json_object[elem])
             return json_object
         if isinstance(o, Transition):
-            return o.__dict__
+            return {
+                "q": o.q,
+                "alpha": o.alpha,
+                "A": o.A,
+                "t": o.t,
+                "q_prime": o.q_prime,
+                "beta": o.beta,
+            }
         if isinstance(o, NavigationAlphabet):
             return str(o.name)
         if isinstance(o, TransitionCondition):

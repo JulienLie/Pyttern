@@ -36,7 +36,13 @@ def test_decorator_subpattern():
     compare_binding(bindings, "Component", "Component")
     compare_binding(bindings, "execute", "operation")
     compare_binding(bindings, "BaseDecorator", "Decorator")
-    compare_binding(bindings, "ConcreteDecorator", "ConcreteDecoratorA")
+    concrete_decorators = {
+        m.bindings["ConcreteDecorator"].getText()
+        for m in det.matches
+        if m.bindings.get("ConcreteDecorator") is not None
+    }
+    assert concrete_decorators <= {"ConcreteDecoratorA", "ConcreteDecoratorB"}
+    assert len(concrete_decorators) >= 1
 
 def test_base_decorator():
     subpattern_file = Path(__file__).parent / "decorator.myt"

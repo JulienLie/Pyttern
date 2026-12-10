@@ -1,247 +1,256 @@
-"""Java pattern-to-PDA compiler translating Java AST patterns into Pushdown Automata."""
+"""Java pattern-to-PDA compiler translating `tree-sitter-jattern` TreeArenas into PDAs."""
 
-import math
-from typing import Any
+from __future__ import annotations
 
-from loguru import logger
-
-from .tree_pruner import TreePruner
-from ...antlr.java.JavaParser import JavaParser
-from ...antlr.java.JavaParserVisitor import JavaParserVisitor
+from ..generic_to_pda import CompoundWildcardSpec, Generic_to_PDA, GrammarSpec
+from ...simulator.pda.PDA import PDA
 from ...simulator.pda.PDA_alphabets import NavigationAlphabet
 from ...simulator.pda.transition import NodeTransition, Transition
-from ..generic_to_pda import Generic_to_PDA
+from ...treesitter.tree_arena import NodeId, TreeArena
+
+_INF: float = float("inf")
+
+JAVA_COMPOUND_STATEMENTS: tuple[str, ...] = (
+    "if_statement",
+    "for_statement",
+    "enhanced_for_statement",
+    "while_statement",
+    "do_statement",
+    "try_statement",
+    "try_with_resources_statement",
+    "switch_expression",
+    "synchronized_statement",
+    "labeled_statement",
+)
+
+JAVA_GRAMMAR = GrammarSpec(
+    bound_open="(",
+    bound_close=")",
+    unbounded_containers=frozenset(
+        {
+            "program",
+            "class_body",
+            "interface_body",
+            "record_body",
+            "enum_body",
+            "block",
+            "constructor_body",
+        }
+    ),
+    unbounded_container_min=0,
+    unbounded_child_wildcards=frozenset({"multiple_wildcard"}),
+    list_containers=frozenset(
+        {
+            "formal_parameters",
+            "argument_list",
+            "array_initializer",
+            "element_value_array_initializer",
+            "block",
+            "constructor_body",
+            "class_body",
+            "interface_body",
+            "record_body",
+            "enum_body",
+        }
+    ),
+)
+
+JAVA_COMPOUND_SPEC = CompoundWildcardSpec(
+    block_kinds=("block", "switch_block_statement_group"),
+    compound_stmt_kinds=JAVA_COMPOUND_STATEMENTS,
+    clause_kinds=("catch_clause", "finally_clause", "switch_block", "switch_rule"),
+    allow_bare_block=True,
+    block_depth_increment=0,
+    require_non_empty_block=True,
+)
+
+JAVA_MULTIPLE_STMT_PARENTS: frozenset[str] = frozenset(
+    {"program", "block", "constructor_body", "class_body", "interface_body"}
+)
 
 
-class Java_to_PDA(Generic_to_PDA, JavaParserVisitor):
-    """Compiles Java AST patterns into Pushdown Automata (PDAs)."""
+class Java_to_PDA(Generic_to_PDA):
+    """Compiles a pruned `tree-sitter-jattern` `TreeArena` into `{ '__main__': PDA }`."""
 
-    def __init__(self) -> None:
-        """Initialize the Java compiler with grammar rules, skippable nodes, and pruner."""
-        grammar = JavaParser
-        skippable_nodes = [
-            "BlockStatementContext",
-            "PackageDeclarationContext",
-            "ImportDeclarationContext",
-            "TypeDeclarationContext",
-            "ClassBodyDeclarationContext",
-            "InterfaceBodyDeclarationContext",
-            "RecordDeclarationContext",
-            "CompactConstructorDeclarationContext",
-        ]
-        remove_double_wildcard = [
-            grammar.List_wildcardContext,
-        ]
-        tree_pruner = TreePruner()
+    def compile(self, arena: TreeArena) -> dict[str, PDA]:
+        """Compile `arena` starting at `arena.root` into `{ '__main__': PDA }`."""
+        self.visit_node(arena, arena.root)
+        return self.finalize()
 
-        super().__init__(grammar, skippable_nodes, remove_double_wildcard, tree_pruner)
+    def visit(self, arena: TreeArena) -> dict[str, PDA]:
+        """Compatibility alias for `compile(arena)`."""
+        return self.compile(arena)
 
-    def define_boundaries(self, ctx: Any) -> tuple[int, int | float]:
-        """Compute the minimum down and maximum up traversal bounds for a Java context.
+    @staticmethod
+    def _is_wildcard_declarator_without_dims(arena: TreeArena, node_id: NodeId) -> bool:
+        node = arena.nodes[node_id]
+        if node.kind != "variable_declarator":
+            return False
+        has_dims = any(arena.nodes[cid].kind == "dimensions" for cid in node.children)
+        has_wildcard_name = bool(node.children) and arena.nodes[node.children[0]].kind in (
+            "simple_wildcard",
+            "var_wildcard",
+        )
+        return not has_dims and has_wildcard_name
 
-        Args:
-            ctx: Java AST rule context.
-
-        Returns:
-            tuple[int, int | float]: (down_limit, up_limit) bounds.
-        """
-        logger.debug(f"Defining boundaries for {ctx.__class__.__name__} {hash(ctx)}: {ctx.getText()}")
-        down = up = 0
-
-        if isinstance(
-            ctx,
-            (
-                self.grammar.CompilationUnitContext,
-                self.grammar.ClassBodyContext,
-                self.grammar.InterfaceBodyContext,
-                self.grammar.RecordBodyContext,
-                self.grammar.BlockContext,
-            ),
+    def define_java_boundaries(
+        self, arena: TreeArena, node_id: NodeId
+    ) -> tuple[int, int | float]:
+        down, up = self.define_boundaries(arena, node_id, JAVA_GRAMMAR)
+        if (
+            arena.nodes[node_id].kind not in JAVA_GRAMMAR.unbounded_containers
+            and self._is_wildcard_declarator_without_dims(arena, node_id)
         ):
-            logger.debug(f"Context {ctx.__class__.__name__} is a file input or block, setting boundaries to 0 and inf")
-            down = 0
-            up = math.inf
-        elif isinstance(ctx, (self.grammar.BlockStatementContext)):
-            # Special case for the simple wildcard: a block statement can have either 1 child (most cases) or 2 children (local variable definition)
-            logger.debug(f"Context {ctx.__class__.__name__} is a block statement, setting boundaries to 1 and 2")
-            down = 1
-            up = 2
-        elif (
-            isinstance(ctx, self.grammar.VariableDeclaratorIdContext)
-            and ctx.getChildCount() == 1
-            and (isinstance(ctx.getChild(0), self.grammar.Simple_wildcardContext)
-                 or isinstance(ctx.getChild(0), self.grammar.Var_wildcardContext))
-        ):
-            # Special case for the variable declarator: it can have either 1 child (most cases) or 2n+1 children (if it is a list)
-            down = 1
-            up = math.inf
+            up = _INF
+        return (down, up)
+
+    def visit_node(self, arena: TreeArena, node_id: NodeId) -> int:
+        node = arena.nodes[node_id]
+
+        if node.is_block_end:
+            return self.visit_block_end(arena, node_id)
+
+        kind = node.kind
+        if kind in JAVA_GRAMMAR.list_containers:
+            res = self.visit_zero_or_more_container(
+                arena, node_id, JAVA_GRAMMAR.bound_open, JAVA_GRAMMAR.bound_close
+            )
+            if res is not None:
+                return res
+            return self.visit_children(arena, node_id)
+
+        if kind == "simple_wildcard":
+            self.emit_skippable_stmt_loop_if_needed(arena, node_id)
+            return self.visit_simple_wildcard()
+        if kind == "var_wildcard":
+            self.emit_skippable_stmt_loop_if_needed(arena, node_id)
+            raw = arena.text(node_id).strip()
+            name = raw[1:].strip() if raw.startswith("#") else raw
+            return self.visit_var_wildcard(name)
+        if kind == "multiple_wildcard":
+            return self.visit_multiple_wildcard(arena, node_id)
+        if kind == "number_wildcard":
+            self.emit_skippable_stmt_loop_if_needed(arena, node_id)
+            low, high = self.parse_number_bounds(
+                arena.text(node_id), JAVA_GRAMMAR.bound_open, JAVA_GRAMMAR.bound_close
+            )
+            parent_id = arena.parent(node_id)
+            is_last = parent_id is not None and arena.nodes[parent_id].children[-1] == node_id
+            return self.visit_number_wildcard(low, high, is_last)
+        if kind == "contains_wildcard":
+            self.emit_skippable_stmt_loop_if_needed(arena, node_id)
+            return self.visit_contains_wildcard(arena, node_id)
+        if kind == "compound_wildcard":
+            return self.visit_compound_wildcard(arena, node_id)
+        if kind == "multiple_compound_wildcard":
+            return self.visit_multiple_compound_wildcard(arena, node_id)
+        return self.visit_children(arena, node_id)
+
+    def visit_children(self, arena: TreeArena, node_id: NodeId) -> int:
+        node = arena.nodes[node_id]
+        if not node.children:
+            if arena.is_stmt(node_id):
+                self.emit_skippable_stmt_loop_if_needed(arena, node_id)
+            return self.visit_terminal(arena, node_id)
+
+        children = self.prepare_children(arena, node_id, JAVA_GRAMMAR)
+        down, up = self.define_java_boundaries(arena, node_id)
+
+        self.emit_skippable_stmt_loop_if_needed(arena, node_id)
+
+        next_state = self.pda.new_state()
+        self.add_node_lc(self.current_state, node.kind, down, up, next_state)
+        self.current_state = next_state
+
+        frame = self.enter_branch()
+        wildcard_declarator = self._is_wildcard_declarator_without_dims(arena, node_id)
+        count = len(children)
+        last_idx = count - 1
+        for i, cid in enumerate(children):
+            if i == last_idx:
+                self.restore_for_last_child(frame, 1)
+            self.visit_node(arena, cid)
+            if i == 0 and wildcard_declarator and count > 1:
+                q = self.current_state
+                self.pda.add_transition(
+                    Transition(
+                        q,
+                        [],
+                        NodeTransition("dimensions", 0, _INF),
+                        [NavigationAlphabet.RIGHT_SIBLING],
+                        q,
+                        [],
+                    )
+                )
+
+        return next_state
+
+    def visit_multiple_wildcard(self, arena: TreeArena, node_id: NodeId) -> int:
+        parent_id = arena.parent(node_id)
+        if parent_id is not None and arena.nodes[parent_id].kind in JAVA_MULTIPLE_STMT_PARENTS:
+            return self.current_state
+        return self.visit_list_wildcard()
+
+    def visit_contains_wildcard(self, arena: TreeArena, node_id: NodeId) -> int:
+        self.add_body_transition(True)
+        inner_id = next(
+            (cid for cid in arena.nodes[node_id].children if arena.nodes[cid].is_named),
+            None,
+        )
+        if inner_id is None:
+            raise ValueError("Empty contains_wildcard")
+        return self.visit_node(arena, inner_id)
+
+    def visit_compound_wildcard(self, arena: TreeArena, node_id: NodeId) -> int:
+        node = arena.nodes[node_id]
+        block_id = next(
+            (cid for cid in node.children if arena.nodes[cid].kind == "block"),
+            None,
+        )
+        if block_id is None:
+            raise ValueError("Missing block body in Java compound_wildcard")
+
+        num_id = next(
+            (cid for cid in node.children if arena.nodes[cid].kind == "wildcard_number"),
+            None,
+        )
+        if num_id is not None:
+            min_d, max_d = self.parse_number_bounds(
+                arena.text(num_id), JAVA_GRAMMAR.bound_open, JAVA_GRAMMAR.bound_close
+            )
         else:
-            for child in ctx.children:
-                if self.lookahead(
-                    child,
-                    (
-                        self.grammar.List_wildcardContext,
-                        self.grammar.Simple_compound_wildcardContext,
-                        self.grammar.Contains_wildcardContext,
-                    ),
-                ) is not None:
-                    logger.debug(f"Child {child.__class__.__name__} is a list or compound wildcard, setting boundaries to 0 and inf")
-                    up = math.inf
-                    continue
+            min_d, max_d = (1, 1)
 
-                only_wildcard = lambda c: "wildcard" in c.__class__.__name__
-                everything = lambda _: True
-                predicate = everything if "list" in ctx.__class__.__name__ else only_wildcard
-
-                simple_node = self.lookahead(child, self.grammar.Number_wildcardContext, predicate)
-                if simple_node is not None:
-                    numbers_node = simple_node.getChild(0, self.grammar.Wildcard_numberContext)
-                    if numbers_node is not None:
-                        logger.debug(f"Child {child.__class__.__name__} has wildcard numbers, visiting numbers node")
-                        min_n, max_n = numbers_node.accept(self)
-                        up += max_n
-                        down += min_n
-                        continue
-                down += 1
-                up += 1
-
-        return down, up
-
-    def visitSimple_compound_wildcard(self, ctx: Any) -> Any:
-        """Visit simple compound wildcard ($*) across Java try/catch, switch/case, and blocks.
-
-        Args:
-            ctx: Simple compound wildcard context.
-
-        Returns:
-            Any: Result of visiting the block statement body.
-        """
-        # Transition to push B on the stack
-        dummy_state = Generic_to_PDA.add_body_transition(self, False)
-
-        # Find body node
-        self_transition = Transition(dummy_state, "", NodeTransition(''), [NavigationAlphabet.RIGHT_SIBLING], dummy_state, '')
-        self.pda.add_transition(self_transition)
-
-        # Here, we need to handle different cases: try/catch, switch/case, and block vs statement
-        inside_wildcard_state = self.pda.new_state()
-
-        # TRY/CATCH
-        # Add single left child transition in case it's a catchClause -> Block
-        catchclause_transition = Transition(
-            dummy_state, "", NodeTransition("CatchClauseContext", 0, math.inf), [NavigationAlphabet.LEFT_CHILD], dummy_state, 'I'
+        dummy_state = self.build_compound_wildcard_entry(
+            arena, node_id, min_d, max_d, JAVA_COMPOUND_SPEC
         )
-        self.pda.add_transition(catchclause_transition)
+        ret = self.visit_block_children_only(arena, block_id)
+        if max_d == 0:
+            self.add_body_epsilon(dummy_state, ret)
+        return ret
 
-        # Add single left child transition in case it's a finallyBlock -> Block
-        finally_transition = Transition(
-            dummy_state, "", NodeTransition("FinallyBlockContext", 0, math.inf), [NavigationAlphabet.LEFT_CHILD], dummy_state, 'I'
+    def visit_multiple_compound_wildcard(self, arena: TreeArena, node_id: NodeId) -> int:
+        block_id = next(
+            (cid for cid in arena.nodes[node_id].children if arena.nodes[cid].kind == "block"),
+            None,
         )
-        self.pda.add_transition(finally_transition)
+        if block_id is None:
+            raise ValueError("Body of multiple compound wildcard cannot be empty")
+        self.emit_skippable_stmt_loop_if_needed(arena, node_id)
+        self.add_body_transition(True)
+        return self.visit_block_children_only(arena, block_id)
 
-        # SWITCH/CASE
-        # Add single left child transition in case it's a switchBlockStatementGroup -> Block
-        switch_state = self.pda.new_state()
-        switch_transition = Transition(
-            dummy_state, "", NodeTransition("SwitchBlockStatementGroupContext", 0, math.inf), [NavigationAlphabet.LEFT_CHILD], switch_state, 'I'
-        )
-        self.pda.add_transition(switch_transition)
-        self_transition = Transition(switch_state, "", NodeTransition(''), [NavigationAlphabet.RIGHT_SIBLING], switch_state, '')
-        self.pda.add_transition(self_transition)
-        after_switch_transition = Transition(switch_state, "", NodeTransition(''), [], inside_wildcard_state, '')
-        self.pda.add_transition(after_switch_transition)
+    def visit_block_children_only(self, arena: TreeArena, block_id: NodeId) -> int:
+        children = self.prepare_children(arena, block_id, JAVA_GRAMMAR)
+        if JAVA_COMPOUND_SPEC.require_non_empty_block and not children:
+            raise ValueError("Body of compound wildcard cannot be empty")
+        frame = self.enter_branch()
+        last_idx = len(children) - 1
+        for i, cid in enumerate(children):
+            if i == last_idx:
+                self.restore_for_last_child(frame, JAVA_COMPOUND_SPEC.block_depth_increment)
+            self.visit_node(arena, cid)
+        return self.current_state
 
-        # BLOCK
-        # Add single left child transition in case it's directly a Block node
-        block_transition = Transition(
-            dummy_state, "", NodeTransition("BlockContext", 0, math.inf), [NavigationAlphabet.LEFT_CHILD], inside_wildcard_state, 'I'
-        )
-        self.pda.add_transition(block_transition)
 
-        # STATEMENT
-        # Add double left child transition in case it's a Statement -> CompoundStatement -> Block
-        after_statement_state = self.pda.new_state()
-        statement_transition = Transition(
-            dummy_state, "", NodeTransition("StatementContext"), [NavigationAlphabet.LEFT_CHILD], after_statement_state, 'I'
-        )
-        self.pda.add_transition(statement_transition)
-
-        after_compound_state = self.pda.new_state()
-        statement_transition = Transition(
-            after_statement_state, "", NodeTransition("Compound_stmtContext"), [NavigationAlphabet.LEFT_CHILD], after_compound_state, 'I'
-        )
-        self.pda.add_transition(statement_transition)
-
-        statement_transition = Transition(
-            after_compound_state, "", NodeTransition("BlockContext", 0, math.inf), [NavigationAlphabet.LEFT_CHILD], inside_wildcard_state, 'I'
-        )
-        self.pda.add_transition(statement_transition)
-
-        self.current_state = inside_wildcard_state
-
-        # Explore body
-        blockStatementChild = ctx.getChild(0, self.grammar.BlockContext).getChild(0, self.grammar.BlockStatementContext)
-        if blockStatementChild is not None:
-            return blockStatementChild.accept(self)
-
-    def visitBlockStatement(self, ctx: Any) -> Any:
-        """Visit block statement and route list wildcards appropriately.
-
-        Args:
-            ctx: BlockStatement context.
-
-        Returns:
-            Any: Target state or statement visit result.
-        """
-        lookahead_list_wildcard = self.lookahead(ctx, self.grammar.List_wildcardContext)
-        if lookahead_list_wildcard:
-            return self.visitList_wildcard(lookahead_list_wildcard)
-
-        return super().visitStatement(ctx)
-
-    def visitFormalParameters(self, ctx: Any) -> Any:
-        """Visit formal parameters and handle empty list wildcard cases.
-
-        Args:
-            ctx: FormalParameters context.
-
-        Returns:
-            Any: Target state or child visit result.
-        """
-        return self.handle_empty_list(ctx)
-
-    def visitExpressionList(self, ctx: Any) -> Any:
-        """Visit expression list and handle empty list wildcard cases.
-
-        Args:
-            ctx: ExpressionList context.
-
-        Returns:
-            Any: Target state or child visit result.
-        """
-        return self.handle_empty_list(ctx)
-
-    def visitArguments(self, ctx: Any) -> Any:
-        """Visit method arguments and handle empty list wildcard cases.
-
-        Args:
-            ctx: Arguments context.
-
-        Returns:
-            Any: Target state or child visit result.
-        """
-        return self.handle_empty_list(ctx)
-
-    def visitMultiple_compound_wildcard(self, ctx: Any) -> Any:
-        """Visit multiple compound wildcard ($**) and delegate to generic handler.
-
-        Args:
-            ctx: Multiple compound wildcard context.
-
-        Returns:
-            Any: Target state index.
-        """
-        blockStatementChild = ctx.getChild(0, self.grammar.BlockContext).getChild(0, self.grammar.BlockStatementContext)
-
-        return super().visitGenericMultiple_compound_wildcard(ctx, blockStatementChild)
-
+__all__ = ["JAVA_COMPOUND_SPEC", "JAVA_GRAMMAR", "Java_to_PDA"]
