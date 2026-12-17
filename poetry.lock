@@ -155,7 +155,7 @@ version = "7.18.0"
 description = "Code coverage measurement for Python"
 optional = false
 python-versions = ">=3.11"
-groups = ["main"]
+groups = ["test"]
 files = [
     {file = "coverage-7.18.0-cp311-cp311-macosx_10_9_x86_64.whl", hash = "sha256:186da9badea00c533b5442eedd817f58dbd788ca1828209c8aece222f2184dc0"},
     {file = "coverage-7.18.0-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:8369e55eaf84968595bf12257bfe577a10ddc52749d4ce885da14a0b0c70dfaa"},
@@ -1842,4 +1842,4 @@ docs = ["Sphinx"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11"
-content-hash = "36a944db58e1d545c86fd5dcc7ccf02cbc4262f5d7ed3e3fcad80c3910d1b0fc"
+content-hash = "16b2a19c6515ce6a7fec1c10ab0c0b193f10b69128bf3f9a2a817ecbb7b06d42"
