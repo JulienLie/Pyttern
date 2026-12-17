@@ -1,4 +1,4 @@
-"""Flat arena Concrete Syntax Tree (CST) built from tree-sitter-pyttern / tree-sitter-jattern.
+"""Flat arena Concrete Syntax Tree (CST) built from Tree-sitter grammars.
 
 Every node is stored in a contiguous list (`nodes: list[NodeData]`) indexed by `NodeId` (`int`),
 mirroring Rust's `TreeArena` for O(1) parent, left-child, and right-sibling navigation in the
@@ -7,59 +7,55 @@ PDA simulator as well as lightweight cloning/mutation for pruning and subpattern
 
 from __future__ import annotations
 
+import warnings
 from typing import Any
 
 import tree_sitter
-import tree_sitter_jattern
-import tree_sitter_pyttern
+from loguru import logger
 
 from ..language_processors.languages import Languages
+from .syntax_config import DEFAULT_SYNTAX_CONFIG, TreeSyntaxConfig
 
 NodeId = int
 
-_DELIMITERS: frozenset[str] = frozenset({"(", ")", "[", "]", "{", "}", ",", ":", ";", "."})
-_COMMENT_KINDS: frozenset[str] = frozenset({"comment", "line_comment", "block_comment"})
-_COMPOUND_KINDS: frozenset[str] = frozenset(
-    {
-        "if_statement",
-        "for_statement",
-        "while_statement",
-        "with_statement",
-        "try_statement",
-        "function_definition",
-        "class_definition",
-        "match_statement",
-        "decorated_definition",
-        "elif_clause",
-        "else_clause",
-        "except_clause",
-        "finally_clause",
-        "case_clause",
-    }
-)
-_JAVA_STMT_PARENTS: frozenset[str] = frozenset(
-    {
-        "program",
-        "block",
-        "constructor_body",
-        "class_body",
-        "interface_body",
-        "enum_body",
-        "switch_block_statement_group",
-    }
-)
 
-_PY_LANGUAGE: tree_sitter.Language = tree_sitter.Language(tree_sitter_pyttern.language())
-_JAVA_LANGUAGE: tree_sitter.Language = tree_sitter.Language(tree_sitter_jattern.language())
-_PARSERS: dict[Languages, tree_sitter.Parser] = {
-    Languages.PYTHON: tree_sitter.Parser(_PY_LANGUAGE),
-    Languages.JAVA: tree_sitter.Parser(_JAVA_LANGUAGE),
-}
+def _is_trace_enabled() -> bool:
+    """Return True if any loguru handler is active at TRACE level or below."""
+    core = getattr(logger, "_core", None)
+    handlers = getattr(core, "handlers", None)
+    return any(h._levelno <= 5 for h in handlers.values()) if handlers else False
 
 
-def get_ts_parser(language: Languages) -> tree_sitter.Parser:
-    """Return the cached tree-sitter Parser for `language`."""
-    return _PARSERS[language]
+def _is_debug_enabled() -> bool:
+    """Return True if any loguru handler is active at DEBUG level or below."""
+    core = getattr(logger, "_core", None)
+    handlers = getattr(core, "handlers", None)
+    return any(h._levelno <= 10 for h in handlers.values()) if handlers else False
+
+
+def get_ts_parser(language: str | Languages) -> tree_sitter.Parser:
+    """Return the cached tree-sitter Parser for ``language`` from the language registry.
+
+    Args:
+        language: Registered language name, alias, or ``Languages`` member.
+
+    Returns:
+        Cached ``tree_sitter.Parser`` instance for the language.
+    """
+    from ..language_processors.registry import get_ts_parser as _registry_get_ts_parser
+
+    return _registry_get_ts_parser(language)
+
+
+def _resolve_syntax_config(language: str, syntax: TreeSyntaxConfig | None) -> TreeSyntaxConfig:
+    if syntax is not None:
+        return syntax
+    try:
+        from ..language_processors.registry import get_language_spec
+
+        return get_language_spec(language).syntax
+    except ValueError:
+        return DEFAULT_SYNTAX_CONFIG
 
 
 class NodeData:
@@ -214,37 +210,94 @@ class ArenaNodeRef:
 class TreeArena:
     """Arena-allocated CST representation supporting O(1) PDA navigation and structural comparison."""
 
-    __slots__ = ("source", "language", "nodes", "root")
+    __slots__ = ("source", "language", "nodes", "root", "syntax")
 
     def __init__(
         self,
         source: str,
-        language: Languages,
+        language: str | Languages,
         nodes: list[NodeData],
         root: NodeId = 0,
+        syntax: TreeSyntaxConfig | None = None,
     ) -> None:
         self.source: str = source
-        self.language: Languages = language
+        self.language: str = language.value if isinstance(language, Languages) else str(language)
         self.nodes: list[NodeData] = nodes
         self.root: NodeId = root
+        self.syntax: TreeSyntaxConfig = _resolve_syntax_config(self.language, syntax)
 
     @classmethod
     def parse(cls, source: str) -> TreeArena:
-        """Parse Python source code or a Pyttern pattern string using `tree-sitter-pyttern`."""
+        """Parse Python source code or a Pyttern pattern string (deprecated).
+
+        Deprecated:
+            Use ``TreeArena.parse_for_language()`` or ``TreeArena.parse_with()`` instead.
+        """
+        warnings.warn(
+            "TreeArena.parse() is deprecated; use TreeArena.parse_for_language() or TreeArena.parse_with() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         return cls.parse_for_language(source, Languages.PYTHON)
 
     @classmethod
-    def parse_for_language(cls, source: str, language: Languages) -> TreeArena:
-        """Parse source or pattern code for the given language (`PYTHON` or `JAVA`)."""
-        parser = _PARSERS[language]
-        lang_label = "tree-sitter-pyttern" if language == Languages.PYTHON else "tree-sitter-jattern"
-        keep_block_semicolon = language == Languages.JAVA
+    def parse_for_language(cls, source: str, language: str | Languages) -> TreeArena:
+        """Parse source or pattern code for any registered language.
+
+        Args:
+            source: Source or pattern text to parse.
+            language: Registered language identifier, alias, or ``Languages`` member.
+
+        Returns:
+            Flattened ``TreeArena`` configured with the language's ``TreeSyntaxConfig``.
+        """
+        from ..language_processors.registry import get_language_spec, get_ts_parser as _get_ts_parser
+
+        spec = get_language_spec(language)
+        parser = _get_ts_parser(spec.name)
+        return cls.parse_with(
+            source=source,
+            parser=parser,
+            syntax=spec.syntax,
+            language=spec.name,
+            grammar_name=spec.grammar_name,
+        )
+
+    @classmethod
+    def parse_with(
+        cls,
+        source: str,
+        parser: tree_sitter.Parser,
+        syntax: TreeSyntaxConfig,
+        language: str | Languages,
+        grammar_name: str | None = None,
+    ) -> TreeArena:
+        """Parse source code using an explicit Tree-sitter parser and syntax configuration.
+
+        Args:
+            source: Source or pattern text to parse.
+            parser: Configured ``tree_sitter.Parser`` instance.
+            syntax: Declarative ``TreeSyntaxConfig`` governing comment/delimiter filtering
+                and statement classification.
+            language: Language identifier stored on the resulting ``TreeArena``.
+            grammar_name: Optional grammar label used in syntax error messages.
+
+        Returns:
+            Flattened ``TreeArena`` with recomputed sibling indices.
+
+        Raises:
+            SyntaxError: If the Tree-sitter parse tree contains any syntax error.
+        """
+        lang_name = language.value if isinstance(language, Languages) else str(language)
+        label = grammar_name or lang_name
+        if _is_debug_enabled():
+            logger.debug(f"Parsing source into TreeArena (language={lang_name}, grammar={label})")
 
         source_bytes = source.encode("utf-8")
         tree = parser.parse(source_bytes)
         root_node = tree.root_node
         if root_node.has_error:
-            raise SyntaxError(f"Syntax error while parsing with {lang_label}: {root_node}")
+            raise SyntaxError(f"Syntax error while parsing with {label}: {root_node}")
 
         nodes: list[NodeData] = []
         root = cls._flatten_ts(
@@ -253,10 +306,12 @@ class TreeArena:
             None,
             None,
             nodes,
-            keep_block_semicolon,
+            syntax,
         )
-        arena = cls(source=source, language=language, nodes=nodes, root=root)
+        arena = cls(source=source, language=lang_name, nodes=nodes, root=root, syntax=syntax)
         arena.recompute_sibling_indices(arena.root)
+        if _is_debug_enabled():
+            logger.debug(f"Flattened TreeArena with {len(nodes)} nodes (language={lang_name})")
         return arena
 
     @classmethod
@@ -267,7 +322,7 @@ class TreeArena:
         parent: NodeId | None,
         field_name: str | None,
         nodes: list[NodeData],
-        keep_block_semicolon: bool,
+        syntax: TreeSyntaxConfig,
     ) -> NodeId:
         idx = len(nodes)
         start_row, start_col = ts_node.start_point
@@ -277,6 +332,9 @@ class TreeArena:
         raw_text = source_bytes[start_byte:end_byte].decode("utf-8")
         is_named = ts_node.is_named
         parent_kind = ts_node.type
+
+        if _is_trace_enabled():
+            logger.trace(f"Flatten node id={idx} kind={parent_kind!r} parent={parent}")
 
         node = NodeData(
             id=idx,
@@ -307,13 +365,14 @@ class TreeArena:
                     child_field = cursor.field_name
                     kind = child.type
 
-                    skip = kind in _COMMENT_KINDS
+                    skip = kind in syntax.comment_kinds
                     if not skip and not child.is_named:
                         trimmed = source_bytes[child.start_byte : child.end_byte].decode("utf-8").strip()
                         if not trimmed:
                             skip = True
-                        elif trimmed in _DELIMITERS and not (
-                            keep_block_semicolon and trimmed == ";" and parent_kind == "block"
+                        elif (
+                            trimmed in syntax.delimiters
+                            and (parent_kind, trimmed) not in syntax.kept_delimiters
                         ):
                             skip = True
 
@@ -324,9 +383,11 @@ class TreeArena:
                             idx,
                             child_field,
                             nodes,
-                            keep_block_semicolon,
+                            syntax,
                         )
                         children.append(child_idx)
+                    elif _is_trace_enabled():
+                        logger.trace(f"Skipped node kind={kind!r} under parent={parent_kind!r}")
 
                 if not cursor.goto_next_sibling():
                     break
@@ -383,7 +444,13 @@ class TreeArena:
 
     def extract_subtree_arena(self, subtree_id: NodeId) -> TreeArena:
         """Extract a detached `TreeArena` rooted at a clone of `subtree_id`."""
-        new_arena = TreeArena(source=self.source, language=self.language, nodes=[], root=0)
+        new_arena = TreeArena(
+            source=self.source,
+            language=self.language,
+            nodes=[],
+            root=0,
+            syntax=self.syntax,
+        )
         root = new_arena.clone_subtree_from(self, subtree_id)
         new_arena.root = root
         new_arena.recompute_sibling_indices(root)
@@ -433,20 +500,11 @@ class TreeArena:
     def is_stmt(self, node_id: NodeId) -> bool:
         """Return True when `node_id` is a skippable statement/declaration inside its enclosing scope."""
         n = self.nodes[node_id]
-        if n.is_block_end or n.kind == "<EOF>":
+        if n.is_block_end or n.kind == "<EOF>" or n.kind in self.syntax.non_stmt_kinds:
             return False
         parent_id = n.parent
         parent_kind = self.nodes[parent_id].kind if parent_id is not None else None
-        if self.language == Languages.PYTHON:
-            return parent_kind in ("module", "block")
-        if n.kind in ("switch_label", "package_declaration"):
-            return False
-        return parent_kind in _JAVA_STMT_PARENTS
-
-    @staticmethod
-    def is_compound_kind(kind: str) -> bool:
-        """Return True when `kind` represents a compound statement or clause in Python."""
-        return kind in _COMPOUND_KINDS
+        return parent_kind in self.syntax.stmt_parent_kinds
 
     def text(self, node_id: NodeId) -> str:
         return self.nodes[node_id].text

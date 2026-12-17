@@ -2,17 +2,20 @@ from __future__ import annotations
 
 import json
 import os
+import warnings
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from loguru import logger
 
-from pyttern.language_processors import Languages, get_processor
+from pyttern.language_processors import Languages, get_processor, resolve_language
 from pyttern.language_processors.base_processor_interface import BaseProcessor
-from pyttern.language_processors.java_processor import JavaProcessor
-from pyttern.language_processors.python_processor import PythonProcessor
 from pyttern.pattern.compiled import CompiledPattern, LeafPattern
 from pyttern.pattern.composite import CompositePattern, AndPattern, OrPattern, NotPattern
 from pyttern.subpattern.catalog import SubPatternCatalog
+
+_UNSET: Any = object()
 
 
 class PatternCompiler:
@@ -25,37 +28,45 @@ class PatternCompiler:
         self,
         language: Languages | str | BaseProcessor,
         catalog: SubPatternCatalog | None = None,
-        prune_type_annotations: bool | None = None,
+        prune_type_annotations: bool | None = _UNSET,
+        processor_options: Mapping[str, Any] | None = None,
     ) -> None:
-        self.language: Languages | None
+        self.language: str | None
+        if prune_type_annotations is not _UNSET:
+            warnings.warn(
+                "Passing 'prune_type_annotations' directly to PatternCompiler is deprecated; "
+                "pass processor_options={'prune_type_annotations': ...} or a configured "
+                "processor instance instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+
         if isinstance(language, BaseProcessor):
             self.processor = language
-            if isinstance(language, PythonProcessor):
-                self.language = Languages.PYTHON
-            elif isinstance(language, JavaProcessor):
-                self.language = Languages.JAVA
+            lang_name = language.language
+            if lang_name:
+                self.language = (
+                    Languages(lang_name)
+                    if lang_name in Languages._value2member_map_
+                    else lang_name
+                )
             else:
                 self.language = None
-        elif isinstance(language, Languages):
-            self.language = language
-            self.processor = (
-                PythonProcessor(prune_type_annotations=prune_type_annotations)
-                if language == Languages.PYTHON
-                else get_processor(language)
+        elif isinstance(language, (Languages, str)):
+            resolved = resolve_language(language)
+            self.language = (
+                Languages(resolved)
+                if resolved in Languages._value2member_map_
+                else resolved
             )
-        elif isinstance(language, str):
-            try:
-                self.language = Languages(language.lower())
-            except ValueError:
-                try:
-                    self.language = Languages[language.upper()]
-                except KeyError:
-                    raise ValueError(f"Unsupported language: {language}")
-            self.processor = (
-                PythonProcessor(prune_type_annotations=prune_type_annotations)
-                if self.language == Languages.PYTHON
-                else get_processor(self.language)
-            )
+            opts: dict[str, Any] = dict(processor_options) if processor_options is not None else {}
+            if (
+                prune_type_annotations is not _UNSET
+                and resolved == Languages.PYTHON.value
+                and "prune_type_annotations" not in opts
+            ):
+                opts["prune_type_annotations"] = prune_type_annotations
+            self.processor = get_processor(resolved, **opts)
         else:
             raise ValueError(f"Unsupported language: {language}")
 

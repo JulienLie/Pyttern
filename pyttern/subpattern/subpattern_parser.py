@@ -6,12 +6,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..language_processors.languages import Languages
+from ..language_processors.registry import get_language_spec
 from ..treesitter.tree_arena import NodeId, TreeArena
 from .SubPattern import (
-    AndSubPattern,
-    BaseSubPattern,
-    NotSubPattern,
-    OrSubPattern,
+    SubPattern,
     SubPatternArg,
     SubPatternKind,
 )
@@ -22,16 +20,17 @@ if TYPE_CHECKING:
 
 def parse_subpattern_from_string(
     code: str,
-    language: Languages = Languages.PYTHON,
+    language: str | Languages = Languages.PYTHON,
     override: bool = True,
     catalog: SubPatternCatalog | None = None,
-) -> list[BaseSubPattern]:
+) -> list[SubPattern]:
     """Parse all subpattern definitions from a `.myt` source string."""
-    if language != Languages.PYTHON:
-        raise NotImplementedError("Subpatterns are only supported for Python.")
-    normalized = code.strip() + "\n"
-    arena = TreeArena.parse_for_language(normalized, Languages.PYTHON)
-    defs: list[BaseSubPattern] = []
+    spec = get_language_spec(language)
+    if not spec.supports_subpatterns:
+        raise NotImplementedError(f"Subpatterns are not supported for language '{spec.name}'.")
+    normalized = spec.syntax.normalize_source(code)
+    arena = TreeArena.parse_for_language(normalized, spec.name)
+    defs: list[SubPattern] = []
 
     for child_id in arena.nodes[arena.root].children:
         if arena.nodes[child_id].kind == "subpattern_statements":
@@ -44,10 +43,10 @@ def parse_subpattern_from_string(
 
 def parse_subpattern_from_file(
     file: str | Path,
-    language: Languages = Languages.PYTHON,
+    language: str | Languages = Languages.PYTHON,
     override: bool = True,
     catalog: SubPatternCatalog | None = None,
-) -> list[BaseSubPattern]:
+) -> list[SubPattern]:
     """Parse all subpattern definitions from a `.myt` file."""
     content = Path(file).read_text(encoding="utf-8")
     return parse_subpattern_from_string(
@@ -55,7 +54,7 @@ def parse_subpattern_from_file(
     )
 
 
-def _extract_subpattern(arena: TreeArena, stmts_id: NodeId) -> BaseSubPattern:
+def _extract_subpattern(arena: TreeArena, stmts_id: NodeId) -> SubPattern:
     stmts_node = arena.nodes[stmts_id]
     def_id = next(
         (cid for cid in stmts_node.children if arena.nodes[cid].kind == "subpattern_definition"),
@@ -73,13 +72,7 @@ def _extract_subpattern(arena: TreeArena, stmts_id: NodeId) -> BaseSubPattern:
             transformations[t_name] = stmt_arena
 
     code = arena.text(stmts_id).strip()
-    cls_map: dict[SubPatternKind, type[BaseSubPattern]] = {
-        SubPatternKind.AND: AndSubPattern,
-        SubPatternKind.OR: OrSubPattern,
-        SubPatternKind.NOT: NotSubPattern,
-    }
-    cls = cls_map[kind]
-    return cls(
+    return SubPattern(
         name=name,
         args=args,
         transformations=transformations,

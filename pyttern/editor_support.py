@@ -14,7 +14,7 @@ import tree_sitter
 from loguru import logger
 
 from .language_processors.languages import Languages
-from .treesitter.tree_arena import get_ts_parser
+from .language_processors.registry import get_language_spec, get_ts_parser
 
 # Pyttern-specific wildcard completion items
 PYTTERN_WILDCARDS: list[dict[str, str]] = [
@@ -312,21 +312,22 @@ def _collect_ts_errors(
 def run_diagnostics(
     code: str,
     entry_rule: str = "file_input",
-    language: Languages = Languages.PYTHON,
+    language: str | Languages = Languages.PYTHON,
 ) -> list[dict[str, Any]]:
     """
     Runs Tree-sitter syntax diagnostics on the given code.
 
     :param code: Source code.
     :param entry_rule: Legacy entry rule name (kept for API compatibility).
-    :param language: Target language (`Languages.PYTHON` or `Languages.JAVA`).
+    :param language: Target language name, alias, or ``Languages`` member.
     :return: List of diagnostic dictionaries.
     """
-    code_normalized = code.strip() + "\n" if language == Languages.PYTHON else code
+    spec = get_language_spec(language)
+    code_normalized = spec.syntax.normalize_source(code)
     source_bytes = code_normalized.encode("utf-8")
 
-    logger.debug(f"Parsing code for diagnostics (rule={entry_rule}, lang={language.value})")
-    parser = get_ts_parser(language)
+    logger.debug(f"Parsing code for diagnostics (rule={entry_rule}, lang={spec.name})")
+    parser = get_ts_parser(spec.name)
     tree = parser.parse(source_bytes)
     root = tree.root_node
 

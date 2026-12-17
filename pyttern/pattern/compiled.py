@@ -30,13 +30,13 @@ class CompiledPattern(ABC):
         pass
 
     @property
-    def language(self) -> Languages:
-        """The `Languages` enum associated with this pattern (defaults to PYTHON)."""
-        from pyttern.language_processors.java_processor import JavaProcessor
-
+    def language(self) -> str:
+        """The language identifier associated with this pattern (defaults to ``Languages.PYTHON``)."""
         proc = self.processor
-        if isinstance(proc, JavaProcessor):
-            return Languages.JAVA
+        if proc is not None and proc.language:
+            if proc.language in Languages._value2member_map_:
+                return Languages(proc.language)
+            return proc.language
         return Languages.PYTHON
 
     def _resolve_target(self, target: Any) -> Any:
@@ -113,6 +113,7 @@ class LeafPattern(CompiledPattern):
             code_tree,
             stop_at_first=stop,
             catalog=self.catalog,
+            processor=self._processor,
         )
         matched = match_set.count() > 0
         return MatchResult(

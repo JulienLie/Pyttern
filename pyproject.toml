@@ -7,18 +7,18 @@ readme = "README.md"
 packages = [{include = "pyttern"}]
 
 [tool.poetry.dependencies]
-python = ">3.10"
+python = ">=3.11"
 tree-sitter = ">=0.25.0"
 tree-sitter-pyttern = { git = "https://github.com/JulienLie/tree-sitter-pyttern.git", branch = "main" }
 tree-sitter-jattern = { git = "https://github.com/JulienLie/tree-sitter-jattern.git", branch = "main" }
-cachelib="^0.13.0"
+cachelib="==0.17.2"
 Flask="^3.1.3"
 Flask-Session="^0.8.0"
 Flask_Assets="^2.1.0"
-loguru="^0.7.2"
+loguru="==0.8.0"
 pymemcache="^4.0.0"
 tqdm="^4.66.5"
-flasgger="0.9.7b2"
+flasgger="==0.9.7.1"
 graphviz = "^0.21"
 pyyaml = "^6.0.3"
 frozendict = "^2.4.7"
@@ -30,6 +30,7 @@ pytest-subtests="^0.14.2"
 flake8 = "^7.3.0"
 pytest-timeout = "^2.4.0"
 mypy = "^2.4.0"
+coverage = "^7.18.0"
 
 
 [tool.poetry.group.dev.dependencies]

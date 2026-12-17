@@ -62,7 +62,6 @@ class PDA:
     transitions: dict[int, list[Transition]] = field(default_factory=lambda: {0: []})
     initial_state: int = 0
     final_states: int = 0
-    _calls_not: bool | None = field(default=None, repr=False)
 
     def new_state(self) -> int:
         """Create and register a new state in the automaton.

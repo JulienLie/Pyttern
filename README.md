@@ -154,5 +154,11 @@ def ?():
 
 > **View more:** Check out the [examples/](examples/) directory for comprehensive guides.
 
+## Adding a New Language
+
+Pyttern decouples Tree-sitter parsing and CST syntax rules from core matching via `TreeSyntaxConfig`, `LanguageSpec`, and `register_language(...)`—including automatic plugin discovery through the `pyttern.languages` entry-point group—so you can add new languages without editing core Pyttern files.
+
+> **Learn more:** Follow the step-by-step [Adding a New Language Guide](examples/adding_a_language.md).
+
 ## Contributing
 Detailed tests and edge cases are located in the `tests/` folder. Contributions and feedback are welcome!

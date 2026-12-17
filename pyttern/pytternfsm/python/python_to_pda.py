@@ -9,11 +9,13 @@ from loguru import logger
 from ..generic_to_pda import CompoundWildcardSpec, Generic_to_PDA, GrammarSpec
 from ...simulator.pda.PDA import PDA
 from ...simulator.pda.PDA_alphabets import NavigationAlphabet
-from ...simulator.pda.transition import NodeTransition, Transition
+from ...simulator.pda.transition import CallTransition, NodeTransition, Transition
 from ...treesitter.tree_arena import NodeId, TreeArena
 
 if TYPE_CHECKING:
+    from ...language_processors.base_processor_interface import BaseProcessor
     from ...subpattern.catalog import SubPatternCatalog
+    from ...subpattern.SubPattern import SubPattern
 
 PYTHON_GRAMMAR = GrammarSpec(
     bound_open="{",
@@ -93,6 +95,7 @@ class Python_to_PDA(Generic_to_PDA):
         catalog: SubPatternCatalog | None = None,
         prune_type_annotations: bool | None = None,
         is_statement_site: bool = True,
+        processor: BaseProcessor | None = None,
     ) -> None:
         """Initialize the Python pattern-to-PDA compiler.
 
@@ -102,12 +105,14 @@ class Python_to_PDA(Generic_to_PDA):
                 PDA-level transparency, `True` relies on pre-pruning, `False`
                 enforces exact type annotations).
             is_statement_site: Whether the root node is compiled in statement position.
+            processor: Language processor used to compile referenced subpatterns.
         """
         super().__init__()
         self.catalog: SubPatternCatalog | None = catalog
         self.prune_type_annotations: bool | None = prune_type_annotations
         self.transparent_types: bool = prune_type_annotations is None
         self.root_is_statement: bool = is_statement_site
+        self.processor: BaseProcessor | None = processor
 
     def compile(self, arena: TreeArena) -> dict[str, PDA]:
         """Compile `arena` starting at `arena.root` into `{ '__main__': PDA, ... }`."""
@@ -579,8 +584,34 @@ class Python_to_PDA(Generic_to_PDA):
                     args.append(cleaned)
         return args
 
+    def _emit_subpattern_call(
+        self,
+        subpattern: SubPattern,
+        args: list[str],
+        context_type: str | None = None,
+        call_id: int | None = None,
+    ) -> int:
+        """Validate argument count and append a ``CallTransition`` to ``self.pda``."""
+        subpattern.check_args_count(args)
+        next_state = self.pda.new_state()
+        self.pda.add_transition(
+            Transition(
+                self.current_state,
+                [],
+                CallTransition(
+                    subpattern_name=subpattern.name,
+                    args=list(args),
+                    context_type=context_type,
+                    call_id=call_id,
+                ),
+                [],
+                next_state,
+                [],
+            )
+        )
+        return next_state
+
     def visit_call_wildcard(self, arena: TreeArena, node_id: NodeId) -> int:
-        from ...language_processors.python_processor import PythonProcessor
         from ...subpattern.SubPattern import SubPatternCallContext
 
         node = arena.nodes[node_id]
@@ -635,14 +666,16 @@ class Python_to_PDA(Generic_to_PDA):
             call_id=call_id,
         )
 
-        processor = PythonProcessor(prune_type_annotations=self.prune_type_annotations)
-        transformations = self.catalog.get_or_compile(name, context, processor)
+        if self.processor is None:
+            raise RuntimeError(
+                f"Cannot compile subpattern '{name}': Python_to_PDA requires an injected processor."
+            )
+        transformations = self.catalog.get_or_compile(name, context, self.processor)
         self.dict_pda.update(transformations)
 
-        new_state = subpattern.generate_pda_call(
-            self.pda,
+        new_state = self._emit_subpattern_call(
+            subpattern,
             args_names,
-            self.current_state,
             context_type=ast_ctx_kind,
             call_id=call_id,
         )

@@ -2,10 +2,7 @@
 
 from .catalog import SubPatternCatalog
 from .SubPattern import (
-    AndSubPattern,
-    BaseSubPattern,
-    NotSubPattern,
-    OrSubPattern,
+    SubPattern,
     SubPatternArg,
     SubPatternCallContext,
     SubPatternKind,
@@ -16,10 +13,7 @@ from .subpattern_parser import (
 )
 
 __all__ = [
-    "AndSubPattern",
-    "BaseSubPattern",
-    "NotSubPattern",
-    "OrSubPattern",
+    "SubPattern",
     "SubPatternArg",
     "SubPatternCallContext",
     "SubPatternCatalog",

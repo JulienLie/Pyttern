@@ -11,14 +11,21 @@ from flask_session import Session
 from loguru import logger
 
 from ...editor_support import run_diagnostics
-from ...language_processors import Languages, get_processor, determine_language, determine_language_from_code
-from ...subpattern.subpattern_parser import parse_subpattern_from_string
+from ...language_processors import (
+    Languages,
+    determine_language,
+    determine_language_from_code,
+    get_processor,
+    list_languages,
+    resolve_language,
+)
+from ...subpattern.catalog import SubPatternCatalog
 from ...pattern import PatternCompiler
 from ...simulator.Matcher import Matcher
 from ...simulator.pda.PDA import PDAEncoder
 from ...treesitter.tree_arena import TreeArena
 
-loaded_subpatterns: dict[str, Any] = {}
+subpattern_catalog: SubPatternCatalog = SubPatternCatalog()
 
 app = Flask(__name__, static_folder='dist', static_url_path='')
 app.secret_key = b'a78b11744f599a29207910d3b55eded2dd22cbf9c1dc6c007586b68ff649ac6f'
@@ -73,13 +80,20 @@ def file_check() -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     return _file_check
 
 
-def get_matcher(pattern_code: str, code: str, lang: str | Languages | None = None) -> Matcher:
+def get_matcher(
+    pattern_code: str,
+    code: str,
+    lang: str | Languages | None = None,
+    catalog: SubPatternCatalog | None = None,
+) -> Matcher:
     """Create and initialize a Matcher instance from pattern and code strings.
 
     Args:
         pattern_code: Source pattern code string.
         code: Target code snippet string.
         lang: Target programming language. If None, language is auto-detected.
+        catalog: Subpattern catalog to use during compilation and matching.
+            Defaults to the visualizer's shared ``subpattern_catalog``.
 
     Returns:
         Matcher: Initialized Matcher instance ready for simulation.
@@ -92,12 +106,18 @@ def get_matcher(pattern_code: str, code: str, lang: str | Languages | None = Non
     if lang is None:
         raise Exception("Cannot determine the language")
 
+    active_catalog = catalog if catalog is not None else subpattern_catalog
     current_language_processor = get_processor(lang)
     pyttern_tree = current_language_processor.generate_tree_from_code(pattern_code)
-    pyttern_fsm = current_language_processor.create_pda(pyttern_tree)
+    pyttern_fsm = current_language_processor.create_pda(pyttern_tree, catalog=active_catalog)
     code_tree = current_language_processor.generate_tree_from_code(code)
 
-    return Matcher(pyttern_fsm, code_tree)
+    return Matcher(
+        pyttern_fsm,
+        code_tree,
+        catalog=active_catalog,
+        processor=current_language_processor,
+    )
 
 
 def try_processors(code: str) -> str:
@@ -109,8 +129,7 @@ def try_processors(code: str) -> str:
     Returns:
         str: JSON string with status 'ok' or 'error'.
     """
-    languages = ["python", "java"]
-    for lang in languages:
+    for lang in list_languages():
         try:
             processor = get_processor(lang)
             processor.generate_tree_from_code(code)
@@ -176,8 +195,7 @@ def validate() -> str:
         current_language_processor = get_processor(pattern_lang)
         current_language_processor.generate_tree_from_code(pattern_code)
     except SyntaxError as e:
-        lang_enum = Languages.JAVA if str(pattern_lang).lower() == "java" else Languages.PYTHON
-        diags = run_diagnostics(pattern_code, language=lang_enum)
+        diags = run_diagnostics(pattern_code, language=resolve_language(pattern_lang))
         first = diags[0] if diags else {"line": 1, "column": 0, "message": str(e)}
         return json.dumps({
             "status": "error",
@@ -252,7 +270,9 @@ def pattern() -> str:
             "message": str(e)
         })
     pattern_tree_graph = PtToJson().visit(pattern_tree)
-    pyttern_fsm = current_language_processor.create_pda(pattern_tree)
+    pyttern_fsm = current_language_processor.create_pda(
+        pattern_tree, catalog=subpattern_catalog
+    )
 
     pattern_fsm_graph = json.loads(json.dumps(pyttern_fsm, cls=PDAEncoder))
     return json.dumps({
@@ -382,9 +402,9 @@ def match() -> str:
     else:
         lang = determine_language_from_code(code)
 
-    matcher = get_matcher(pattern, code, lang)
+    matcher = get_matcher(pattern, code, lang, catalog=subpattern_catalog)
     _, first_state_info, trace_data, n_steps = Matcher.match_with_trace(
-        matcher.pda, matcher.tree, catalog=matcher.catalog
+        matcher.pda, matcher.tree, catalog=matcher.catalog, processor=matcher.processor
     )
     logger.debug(f"Number of steps: {n_steps}")
     session["data"] = trace_data
@@ -453,7 +473,7 @@ def batch_match() -> str:
 
     processor = get_processor(lang)
     logger.debug(processor)
-    compiler = PatternCompiler(language=lang)
+    compiler = PatternCompiler(language=lang, catalog=subpattern_catalog)
     pattern = compiler.compile_json(patterns)
     logger.debug(f"Compiled pattern: {pattern}")
     logger.debug(f"Codes Data {codes}")
@@ -582,8 +602,7 @@ def batch_validate() -> str | Response:
                   "message": None
                 }
             except SyntaxError as e:
-                lang_enum = Languages.JAVA if str(lang).lower() == "java" else Languages.PYTHON
-                diags = run_diagnostics(item["code"], language=lang_enum)
+                diags = run_diagnostics(item["code"], language=resolve_language(lang))
                 first = diags[0] if diags else {"line": 1, "column": 0, "message": str(e)}
                 res[filename] = {
                   "status": "error",
@@ -711,9 +730,7 @@ def parse_subpattern() -> str:
     subpattern_code = request.json["code"]
     lang = Languages.PYTHON
     try:
-        subpatterns = parse_subpattern_from_string(subpattern_code, lang)
-        for sp in subpatterns:
-            loaded_subpatterns[sp.name] = sp
+        subpatterns = subpattern_catalog.load_string(subpattern_code, language=lang)
         logger.debug(f"Parsed subpatterns: {subpatterns}")
     except Exception as e:
         logger.error(f"Error parsing subpattern: {e}")
@@ -730,9 +747,8 @@ def parse_subpattern() -> str:
 def remove_subpattern() -> str:
     subpattern_name = request.json["name"]
     logger.debug(f"Removing subpattern {subpattern_name}")
-    if loaded_subpatterns[subpattern_name] is None:
+    if not subpattern_catalog.remove(subpattern_name):
         return json.dumps({"status": "error", "message": f"No sub pattern called {subpattern_name}"})
-    del loaded_subpatterns[subpattern_name]
     return json.dumps({"status": "ok"})
 
 
@@ -746,7 +762,10 @@ def loaded_subpattern() -> str:
         '200':
             description: Loaded subpatterns
     """
-    subpattern_names = [{'name': subpattern.name, 'code': subpattern.code} for subpattern in loaded_subpatterns.values()]
+    subpattern_names = [
+        {'name': subpattern.name, 'code': subpattern.code}
+        for subpattern in subpattern_catalog.values()
+    ]
 
     return json.dumps({
         "status": "ok",

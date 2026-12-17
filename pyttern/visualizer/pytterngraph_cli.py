@@ -11,7 +11,7 @@ from pyttern.language_processors.languages import Languages
 from pyttern.language_processors import get_processor
 from pyttern.visualizer.pda_visualizer import visualize_pda
 from pyttern.visualizer.pt_visualizer import visualize_parse_tree
-from pyttern.subpattern.subpattern_parser import parse_subpattern_from_file
+from pyttern.subpattern.catalog import SubPatternCatalog
 
 
 def main() -> None:
@@ -90,15 +90,17 @@ def main() -> None:
         output_pdf = output_pdf[:-4]
 
     try:
-        processor = get_processor(Languages[options["lang"].upper()])
+        lang_enum = Languages[options["lang"].upper()]
+        processor = get_processor(lang_enum)
         tree = processor.generate_tree_from_file(input_path)
 
-        # Auto-load any subpatterns in the same directory
+        # Auto-load any subpatterns in the same directory into an explicit catalog
+        catalog = SubPatternCatalog()
         input_dir = os.path.dirname(os.path.abspath(input_path))
         for file in os.listdir(input_dir):
             if file.endswith(".myt"):
                 try:
-                    parse_subpattern_from_file(os.path.join(input_dir, file), Languages[options["lang"].upper()])
+                    catalog.load_file(os.path.join(input_dir, file), language=lang_enum)
                     logger.info(f"Auto-loaded subpattern file: {file}")
                 except Exception as e:
                     logger.warning(f"Failed to auto-load subpattern {file}: {e}")
@@ -117,7 +119,7 @@ def main() -> None:
             )
             logger.info(f"Generated {output_pdf}.pdf (Parse Tree with subpatterns)")
         else:
-            pdas = processor.create_pda(tree)
+            pdas = processor.create_pda(tree, catalog=catalog)
             visualize_pda(
                 pdas, 
                 output_pdf, 

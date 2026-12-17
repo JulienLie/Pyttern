@@ -12,6 +12,7 @@ from .pda.PDA_alphabets import NavigationAlphabet, StackAlphabet
 from .pda.transition import CallTransition, NamedTransition, NodeTransition, Transition
 
 if TYPE_CHECKING:
+    from ..language_processors.base_processor_interface import BaseProcessor
     from ..subpattern.catalog import SubPatternCatalog
 
 
@@ -32,6 +33,7 @@ class Matcher:
         tree: TreeArena,
         parse_tree_root: NodeId | None = None,
         catalog: SubPatternCatalog | None = None,
+        processor: BaseProcessor | None = None,
     ) -> None:
         if isinstance(pda, dict):
             self.pda: PDA = pda.get("__main__", next(iter(pda.values())))
@@ -40,6 +42,7 @@ class Matcher:
         self.tree: TreeArena = tree
         self.parse_tree_root: NodeId = tree.root if parse_tree_root is None else parse_tree_root
         self.catalog: SubPatternCatalog | None = catalog
+        self.processor: BaseProcessor | None = processor
         self.configurations: list[Configuration] = []
         self.match_set: MatchSet = MatchSet()
         self.n_step: int = 0
@@ -57,9 +60,16 @@ class Matcher:
         catalog: SubPatternCatalog | None = None,
         parse_tree_root: NodeId | None = None,
         wrap_bindings: bool = True,
+        processor: BaseProcessor | None = None,
     ) -> MatchSet:
         """Run PDA simulation starting at `parse_tree_root` and return all recorded matches."""
-        matcher = cls(pda, tree, parse_tree_root=parse_tree_root, catalog=catalog)
+        matcher = cls(
+            pda,
+            tree,
+            parse_tree_root=parse_tree_root,
+            catalog=catalog,
+            processor=processor,
+        )
         matcher.wrap_bindings = wrap_bindings
         init_env = (
             Environment.from_dict(initial_bindings) if initial_bindings is not None else None
@@ -78,9 +88,16 @@ class Matcher:
         tree: TreeArena,
         catalog: SubPatternCatalog | None = None,
         parse_tree_root: NodeId | None = None,
+        processor: BaseProcessor | None = None,
     ) -> tuple[MatchSet, tuple[str, int], list[dict[str, Any]], int]:
         """Run PDA simulation with step-by-step tracing enabled."""
-        matcher = cls(pda, tree, parse_tree_root=parse_tree_root, catalog=catalog)
+        matcher = cls(
+            pda,
+            tree,
+            parse_tree_root=parse_tree_root,
+            catalog=catalog,
+            processor=processor,
+        )
         matcher.trace_enabled = True
         matcher.start(None)
         if matcher.configurations:
@@ -255,6 +272,7 @@ class Matcher:
             catalog=self.catalog,
             context_type=ctx_str,
             call_id=transition.call_id,
+            processor=self.processor,
         )
 
     def get_next_node(

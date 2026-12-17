@@ -4,19 +4,19 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from ..language_processors.python_processor import PythonProcessor
-from ..subpattern.SubPattern import BaseSubPattern, SubPatternCallContext, SubPatternKind
+from ..subpattern.SubPattern import SubPattern, SubPatternCallContext, SubPatternKind
 from ..treesitter.tree_arena import NodeId, TreeArena
 from .configuration import Environment
 from .Matcher import Matcher
 from .pda.PDA import PDA
-from .pda.transition import CallTransition
 
 if TYPE_CHECKING:
+    from ..language_processors.base_processor_interface import BaseProcessor
     from ..subpattern.catalog import SubPatternCatalog
 
 
 def get_siblings(tree: TreeArena, node_id: NodeId) -> list[NodeId]:
+    """Return ``node_id`` and all following sibling node IDs in ``tree``."""
     return tree.siblings_from(node_id)
 
 
@@ -30,7 +30,9 @@ def search(
     m_sub: Environment,
     catalog: SubPatternCatalog,
     tree: TreeArena,
+    processor: BaseProcessor | None = None,
 ) -> list[tuple[Environment, int]]:
+    """Run ``tau`` over each sibling node and return deduplicated ``(env, sibling_idx)`` matches."""
     results: list[tuple[Environment, int]] = []
     for i, node_id in enumerate(siblings):
         match_set = Matcher.match(
@@ -41,6 +43,7 @@ def search(
             catalog=catalog,
             parse_tree_root=node_id,
             wrap_bindings=False,
+            processor=processor,
         )
         for m in match_set.matches:
             env = (
@@ -58,12 +61,14 @@ def eval_base(
     m_sub: Environment,
     catalog: SubPatternCatalog,
     tree: TreeArena,
+    processor: BaseProcessor | None = None,
 ) -> list[tuple[Environment, int]]:
+    """Evaluate a single transformation PDA against ``siblings`` and expand skip offsets."""
     results: list[tuple[Environment, int]] = []
     p = max(0, len(siblings) - 1)
     is_stmt = bool(siblings) and tree.is_stmt(siblings[0])
 
-    for m_out, i in search(tau, siblings, m_sub, catalog, tree):
+    for m_out, i in search(tau, siblings, m_sub, catalog, tree, processor=processor):
         start_k = i + 1 if is_stmt else i
         end_k = p + 1 if is_stmt else p
         for k in range(start_k, end_k):
@@ -78,27 +83,20 @@ def not_operator(
     p: int,
     catalog: SubPatternCatalog,
     tree: TreeArena,
+    processor: BaseProcessor | None = None,
 ) -> list[tuple[Environment, int]]:
+    """Evaluate a ``NOT`` subpattern, returning skip offsets strictly before any match."""
     all_matches: list[tuple[Environment, int]] = []
     for tau in transformations.values():
-        all_matches.extend(search(tau, siblings, m_sub, catalog, tree))
+        all_matches.extend(search(tau, siblings, m_sub, catalog, tree, processor=processor))
 
     k_limit = min((i for _, i in all_matches), default=p + 1)
     return [(m_sub, k) for k in range(0, k_limit)]
 
 
 def tau_calls_not(tau: PDA, catalog: SubPatternCatalog) -> bool:
-    if tau._calls_not is not None:
-        return tau._calls_not
-    for transitions in tau.transitions.values():
-        for tr in transitions:
-            if isinstance(tr.A, CallTransition):
-                called = catalog.get(tr.A.subpattern_name)
-                if called is not None and called.kind == SubPatternKind.NOT:
-                    tau._calls_not = True
-                    return True
-    tau._calls_not = False
-    return False
+    """Return True if ``tau`` directly invokes any ``NOT`` subpattern in ``catalog``."""
+    return catalog.calls_not(tau)
 
 
 def or_operator(
@@ -108,12 +106,14 @@ def or_operator(
     p: int,
     catalog: SubPatternCatalog,
     tree: TreeArena,
+    processor: BaseProcessor | None = None,
 ) -> list[tuple[Environment, int]]:
+    """Evaluate an ``OR`` subpattern across all transformation branches."""
     results: list[tuple[Environment, int]] = []
     is_stmt = bool(siblings) and tree.is_stmt(siblings[0])
 
     for tau in transformations.values():
-        if tau_calls_not(tau, catalog):
+        if catalog.calls_not(tau):
             if siblings:
                 match_set = Matcher.match(
                     tau,
@@ -123,6 +123,7 @@ def or_operator(
                     catalog=catalog,
                     parse_tree_root=siblings[0],
                     wrap_bindings=False,
+                    processor=processor,
                 )
                 start_k = 1 if is_stmt else 0
                 end_k = p + 1 if is_stmt else p
@@ -135,7 +136,7 @@ def or_operator(
                     for k in range(start_k, end_k):
                         results.append((env, k))
         else:
-            results.extend(eval_base(tau, siblings, m_sub, catalog, tree))
+            results.extend(eval_base(tau, siblings, m_sub, catalog, tree, processor=processor))
     return _dedup_ordered(results)
 
 
@@ -190,11 +191,14 @@ def and_operator(
     p: int,
     catalog: SubPatternCatalog,
     tree: TreeArena,
+    processor: BaseProcessor | None = None,
 ) -> list[tuple[Environment, int]]:
+    """Evaluate an ``AND`` subpattern requiring every transformation branch to match."""
     results: list[tuple[Environment, int]] = []
     is_stmt = bool(siblings) and tree.is_stmt(siblings[0])
     all_matches: list[list[tuple[Environment, int]]] = [
-        search(tau, siblings, m_sub, catalog, tree) for tau in transformations.values()
+        search(tau, siblings, m_sub, catalog, tree, processor=processor)
+        for tau in transformations.values()
     ]
     if not all_matches or any(not m for m in all_matches):
         return results
@@ -211,18 +215,26 @@ def eval_operator(
     node_id: NodeId,
     m_sub: Environment,
     catalog: SubPatternCatalog,
+    processor: BaseProcessor | None = None,
 ) -> list[tuple[Environment, int]]:
+    """Dispatch subpattern evaluation to the operator corresponding to ``op``."""
     siblings = get_siblings(tree, node_id)
     p = max(0, len(siblings) - 1)
     if op == SubPatternKind.OR:
-        return or_operator(transformations, siblings, m_sub, p, catalog, tree)
+        return or_operator(
+            transformations, siblings, m_sub, p, catalog, tree, processor=processor
+        )
     if op == SubPatternKind.AND:
-        return and_operator(transformations, siblings, m_sub, p, catalog, tree)
-    return not_operator(transformations, siblings, m_sub, p, catalog, tree)
+        return and_operator(
+            transformations, siblings, m_sub, p, catalog, tree, processor=processor
+        )
+    return not_operator(
+        transformations, siblings, m_sub, p, catalog, tree, processor=processor
+    )
 
 
 def call_subpattern(
-    subpattern: BaseSubPattern,
+    subpattern: SubPattern,
     tree: TreeArena,
     current_node: NodeId,
     caller_env: Environment,
@@ -230,31 +242,34 @@ def call_subpattern(
     catalog: SubPatternCatalog,
     context_type: str | None = None,
     call_id: int | None = None,
+    processor: BaseProcessor | None = None,
 ) -> list[tuple[Environment, int]]:
+    """Resolve and evaluate a subpattern call at ``current_node`` within ``caller_env``.
+
+    Delegates cache lookup and on-the-fly compilation to
+    ``SubPatternCatalog.resolve_compiled`` using ``processor`` (falling back to
+    ``tree.language`` when ``processor`` is omitted).
+    """
     subpattern_name = subpattern.name
     node_kind = tree.nodes[current_node].kind
     ctx_kind = context_type if context_type is not None else node_kind
 
-    transformations = catalog.get_compiled(subpattern_name, ctx_kind, call_id=call_id)
-    if transformations is None:
-        transformations = catalog.get_compiled(subpattern_name, node_kind, call_id=call_id)
-    if transformations is None:
-        transformations = catalog.find_any_compiled(subpattern_name)
-    if transformations is None:
-        parent_id = tree.parent(current_node)
-        ctx = SubPatternCallContext(
-            ast_ctx_kind=ctx_kind,
-            is_statement_site=tree.is_stmt(current_node),
-            is_parameter_site=parent_id is not None and tree.nodes[parent_id].kind == "parameters",
-            body_stmts=None,
-            args=list(args),
-            call_id=call_id,
-        )
-        processor = PythonProcessor()
-        try:
-            transformations = catalog.get_or_compile(subpattern_name, ctx, processor)
-        except Exception:
-            return []
+    parent_id = tree.parent(current_node)
+    ctx = SubPatternCallContext(
+        ast_ctx_kind=ctx_kind,
+        is_statement_site=tree.is_stmt(current_node),
+        is_parameter_site=parent_id is not None and tree.nodes[parent_id].kind == "parameters",
+        body_stmts=None,
+        args=list(args),
+        call_id=call_id,
+    )
+    transformations = catalog.resolve_compiled(
+        subpattern_name,
+        ctx,
+        node_kind=node_kind,
+        processor=processor,
+        language=tree.language,
+    )
 
     if subpattern.body_var is not None:
         m_map = dict(caller_env.mapping)
@@ -269,7 +284,15 @@ def call_subpattern(
                 m_map[formal] = bound
         m_sub = Environment.from_dict(m_map)
 
-    results = eval_operator(subpattern.kind, transformations, tree, current_node, m_sub, catalog)
+    results = eval_operator(
+        subpattern.kind,
+        transformations,
+        tree,
+        current_node,
+        m_sub,
+        catalog,
+        processor=processor,
+    )
     if not results:
         return []
 

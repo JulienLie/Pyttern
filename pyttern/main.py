@@ -14,7 +14,14 @@ from pyttern.pattern import MatchResult, PatternCompiler
 from pyttern.pytternfsm.python.match_set import MatchSet
 from pyttern.subpattern.catalog import SubPatternCatalog
 
-from .language_processors import BaseProcessor, Languages, determine_language, get_processor
+from .language_processors import (
+    BaseProcessor,
+    Languages,
+    determine_language,
+    get_processor,
+    list_languages,
+    resolve_language,
+)
 
 
 class PytternMatcher:
@@ -52,7 +59,9 @@ class PytternMatcher:
             self.stop_at_first = bool(stop_at_first) if stop_at_first is not None else False
 
         self.catalog = catalog if catalog is not None else SubPatternCatalog()
-        self._language_processors: dict[Languages, BaseProcessor] = {lang: get_processor(lang) for lang in Languages}
+        self._language_processors: dict[str, BaseProcessor] = {
+            lang: get_processor(lang) for lang in list_languages()
+        }
         self._extension_to_processor: dict[str, BaseProcessor] = {}
         for processor in self._language_processors.values():
             for ext in processor.get_language_extensions():
@@ -91,10 +100,17 @@ class PytternMatcher:
             bool | tuple[bool, MatchResult]: Match result or tuple of (matched, MatchResult).
         """
         logger.info(f"Starting match for pattern '{pattern_path}' on code '{code_path}' with language '{lang}'")
+        processor_options: dict[str, Any] | None = None
+        if (
+            self.prune_type_annotations is not None
+            and not isinstance(lang, BaseProcessor)
+            and resolve_language(lang) == Languages.PYTHON.value
+        ):
+            processor_options = {"prune_type_annotations": self.prune_type_annotations}
         compiler = PatternCompiler(
             language=lang,
             catalog=self.catalog,
-            prune_type_annotations=self.prune_type_annotations,
+            processor_options=processor_options,
         )
         compiled_pattern = compiler.compile(pattern_path)
 
@@ -135,7 +151,9 @@ class PytternMatcher:
                     if processor:
                         break
             if not processor:
-                processor = self._language_processors[Languages.PYTHON]
+                processor = self._language_processors.get(Languages.PYTHON.value) or get_processor(
+                    Languages.PYTHON
+                )
 
             compiler = PatternCompiler(language=processor, catalog=self.catalog)
             compiled_patterns[p_path] = compiler.compile(p_path)
@@ -305,7 +323,7 @@ def main() -> None:
     catalog = SubPatternCatalog()
     sub_patterns = getattr(args, "sub_patterns", None) or getattr(args, "sub", [])
     if sub_patterns:
-        sub_lang = Languages[args.lang.upper()] if args.lang else Languages.PYTHON
+        sub_lang = resolve_language(args.lang) if args.lang else Languages.PYTHON
         for sub_pyttern in sub_patterns:
             ret = catalog.load_file(sub_pyttern, language=sub_lang)
             if len(ret) > 0:
