@@ -1,27 +1,34 @@
 # --- Builder Stage ---
 FROM python:3.11-slim AS builder
 
-# Set environment variables
 ENV POETRY_NO_INTERACTION=1 \
-    POETRY_VIRTUALENVS_CREATE=false
+    POETRY_VIRTUALENVS_CREATE=false \
+    VIRTUAL_ENV=/opt/venv \
+    PATH="/opt/venv/bin:$PATH"
 
-# Install Java (required for ANTLR) and build tools
+# Install git and build tools needed for tree-sitter git dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    default-jre \
+    git \
+    build-essential \
     && rm -rf /var/lib/apt/lists/*
+
+# Install Poetry into the system Python before creating the target virtualenv
+RUN pip install --no-cache-dir poetry
+
+# Create the target virtualenv
+RUN python -m venv $VIRTUAL_ENV
 
 WORKDIR /app
 
-# Copy the project files needed for generation
+# Copy requirements first for layer caching
+COPY pyproject.toml poetry.lock* README.md /app/
+
+# Install dependencies
+RUN poetry install --no-root --only main
+
+# Copy project source and install the package
 COPY pyttern/ /app/pyttern/
-
-# Run ANTLR generation
-# We use the existing generate.sh script
-RUN cd /app/pyttern/antlr && chmod +x generate.sh && ./generate.sh
-
-# Cleanup: Remove non-python files from the antlr directory to save space
-# This removes .g4, .jar, .sh, .tokens, and .interp files
-RUN find /app/pyttern/antlr -type f ! -name "*.py" ! -name "__init__.py" -delete
+RUN poetry install --only main
 
 
 # --- Final Stage ---
@@ -31,33 +38,14 @@ LABEL org.opencontainers.image.source=https://github.com/JulienLie/Pyttern
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    POETRY_VERSION=1.8.3 \
-    POETRY_HOME="/opt/poetry" \
-    POETRY_VIRTUALENVS_CREATE=false \
-    POETRY_NO_INTERACTION=1
-
-# Install system dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
-
-# Install Poetry
-RUN curl -sSL https://install.python-poetry.org | python3 -
-ENV PATH="$POETRY_HOME/bin:$PATH"
+    VIRTUAL_ENV=/opt/venv \
+    PATH="/opt/venv/bin:$PATH"
 
 WORKDIR /app
 
-# Copy requirements
-COPY pyproject.toml poetry.lock* README.md /app/
-
-# Install dependencies
-RUN poetry install --no-root --only main
-
-# Copy the generated code and project from the builder
+# Copy installed virtualenv and package source from builder
+COPY --from=builder /opt/venv /opt/venv
 COPY --from=builder /app/pyttern/ /app/pyttern/
-
-# Install the project
-RUN poetry install --only main
 
 EXPOSE 5000
 
